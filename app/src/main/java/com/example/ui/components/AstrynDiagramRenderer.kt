@@ -280,7 +280,7 @@ object AstrynDiagramParser {
     }
     spec.edges.forEach { e ->
       if (inDegree.containsKey(e.toId) && adjacency.containsKey(e.fromId) && e.fromId != e.toId) {
-        adjacency[e.fromId]!!.add(e.toId)
+        adjacency[e.fromId]?.add(e.toId)
         inDegree[e.toId] = (inDegree[e.toId] ?: 0) + 1
       }
     }

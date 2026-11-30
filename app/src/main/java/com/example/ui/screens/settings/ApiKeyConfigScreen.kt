@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -56,6 +57,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -78,6 +80,8 @@ import com.example.data.local.ApiConnectionStatus
 import com.example.data.local.UserApiKeyManager
 import com.example.data.repository.GeminiModelOption
 import com.example.data.repository.UserPreferencesRepository
+import com.example.ui.audio.AstrynSoundEffect
+import com.example.ui.audio.AstrynSoundEngine
 import com.example.ui.components.AmbientGlassBackground
 import com.example.ui.components.AstrynLogoEmblem
 import com.example.ui.components.GlassButton
@@ -210,6 +214,7 @@ fun AiProviderApiKeyPanel(
   modifier: Modifier = Modifier,
 ) {
   val glass = AppThemeTokens.glass
+  val context = LocalContext.current
   val configState by apiKeyManager.configStateFlow.collectAsState()
   val preferences by preferencesRepository.preferencesFlow.collectAsState()
   val coroutineScope = rememberCoroutineScope()
@@ -291,10 +296,13 @@ fun AiProviderApiKeyPanel(
       // -------------------------------------------------------------------
       Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
+        horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(
+          modifier = Modifier.weight(1f),
+          verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
           Text(
             text = "AI PROVIDER",
             style = MaterialTheme.typography.labelSmall,
@@ -306,6 +314,8 @@ fun AiProviderApiKeyPanel(
             style = MaterialTheme.typography.bodyMedium,
             color = glass.textPrimary,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.testTag("api_provider_name"),
           )
         }
@@ -389,6 +399,8 @@ fun AiProviderApiKeyPanel(
             style = MaterialTheme.typography.labelSmall,
             color = badgeTextTint,
             fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
           )
         }
       }
@@ -406,9 +418,10 @@ fun AiProviderApiKeyPanel(
               .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm)
               .testTag("api_saved_key_card"),
           verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
+          horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
         ) {
           Row(
+            modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
           ) {
@@ -418,17 +431,21 @@ fun AiProviderApiKeyPanel(
               tint = glass.accentCyan,
               modifier = Modifier.size(18.dp),
             )
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
               Text(
-                text = "Saved Key (Masked • Encrypted at Rest)",
+                text = "Saved Key (Masked • Encrypted)",
                 style = MaterialTheme.typography.labelSmall,
                 color = glass.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
               Text(
                 text = configState.maskedKeyPreview.orEmpty(),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = glass.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.testTag("api_saved_key_masked_text"),
               )
             }
@@ -439,6 +456,8 @@ fun AiProviderApiKeyPanel(
             style = MaterialTheme.typography.labelSmall,
             color = glass.accentCyan,
             fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
           )
         }
       }
@@ -619,91 +638,129 @@ fun AiProviderApiKeyPanel(
       // -------------------------------------------------------------------
       // 6. Save API Key, Test Connection, and Clear/Replace Controls
       // -------------------------------------------------------------------
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
-      ) {
-        GlassButton(
-          text = "Save API Key",
-          leadingIcon = Icons.Outlined.Save,
-          variant = GlassButtonVariant.PRIMARY,
-          enabled =
-            draftApiKey.trim().isNotEmpty() &&
-              configState.connectionStatus != ApiConnectionStatus.TESTING,
-          onClick = {
-            val result = apiKeyManager.saveApiKey(draftApiKey)
-            result
-              .onSuccess { savedState ->
-                // Clear plaintext draft from the input box so the full saved key is never exposed
-                draftApiKey = ""
-                isDraftKeyVisible = false
-                isLocalActionError = false
-                localActionNotice =
-                  "Key saved (${savedState.maskedKeyPreview}). Tap 'Test Connection' to verify live Gemini access."
-              }
-              .onFailure { err ->
-                isLocalActionError = true
-                localActionNotice = err.message ?: "Invalid API key format."
-              }
-          },
-          modifier = Modifier.weight(1f).testTag("api_key_save_button"),
-        )
+      val onSaveApiKeyClick: () -> Unit = {
+        val result = apiKeyManager.saveApiKey(draftApiKey)
+        result
+          .onSuccess { savedState ->
+            AstrynSoundEngine.play(context, AstrynSoundEffect.SUCCESS)
+            // Clear plaintext draft from the input box so the full saved key is never exposed
+            draftApiKey = ""
+            isDraftKeyVisible = false
+            isLocalActionError = false
+            localActionNotice =
+              "Key saved (${savedState.maskedKeyPreview}). Tap 'Test Connection' to verify live Gemini access."
+          }
+          .onFailure { err ->
+            AstrynSoundEngine.play(context, AstrynSoundEffect.ERROR)
+            isLocalActionError = true
+            localActionNotice = err.message ?: "Invalid API key format."
+          }
+      }
 
-        GlassButton(
-          text = "Test Connection",
-          leadingIcon = Icons.Outlined.NetworkCheck,
-          variant = GlassButtonVariant.SECONDARY,
-          isLoading = configState.connectionStatus == ApiConnectionStatus.TESTING,
-          enabled =
-            (configState.hasSavedKey ||
-              draftApiKey.trim().isNotEmpty() ||
-              GeminiService.hasBuiltInPlatformKey()) &&
-              configState.connectionStatus != ApiConnectionStatus.TESTING,
-          onClick = {
-            val testingUnsavedDraft = draftApiKey.trim().isNotEmpty()
-            val candidateKey =
-              if (testingUnsavedDraft) {
-                val formatCheck = UserApiKeyManager.validateKeyFormat(draftApiKey)
-                if (!formatCheck.isValidFormat) {
-                  isLocalActionError = true
-                  localActionNotice = formatCheck.feedbackMessage
-                  return@GlassButton
-                }
-                formatCheck.cleanedKey
-              } else {
-                apiKeyManager.getDecryptedApiKey()?.takeIf { it.isNotBlank() }
-                  ?: GeminiService.getBuiltInPlatformKey()
-              }
-            val targetModelId = preferences.selectedModel.modelId
-            apiKeyManager.markTesting(targetModelId)
-            localActionNotice = null
-            coroutineScope.launch {
-              val testResult =
-                geminiService.testConnection(
-                  apiKeyOverride = candidateKey,
-                  model = targetModelId,
-                )
-              testResult
-                .onSuccess {
-                  apiKeyManager.recordConnectionSuccess(targetModelId)
-                  isLocalActionError = false
-                  localActionNotice =
-                    if (testingUnsavedDraft) {
-                      "Connection verified for $targetModelId! Tap 'Save API Key' to save this key."
-                    } else {
-                      "Connection verified! Live response received from $targetModelId."
-                    }
-                }
-                .onFailure { err ->
-                  apiKeyManager.recordConnectionFailure(err, targetModelId)
-                  isLocalActionError = true
-                  localActionNotice =
-                    "Connection test failed. Review the diagnostic message above or replace your key."
+      val onTestConnectionClick: () -> Unit = testAction@{
+        val testingUnsavedDraft = draftApiKey.trim().isNotEmpty()
+        val candidateKey =
+          if (testingUnsavedDraft) {
+            val formatCheck = UserApiKeyManager.validateKeyFormat(draftApiKey)
+            if (!formatCheck.isValidFormat) {
+              AstrynSoundEngine.play(context, AstrynSoundEffect.ERROR)
+              isLocalActionError = true
+              localActionNotice = formatCheck.feedbackMessage
+              return@testAction
+            }
+            formatCheck.cleanedKey
+          } else {
+            apiKeyManager.getDecryptedApiKey()?.takeIf { it.isNotBlank() }
+              ?: GeminiService.getBuiltInPlatformKey()
+          }
+        val targetModelId = preferences.selectedModel.modelId
+        apiKeyManager.markTesting(targetModelId)
+        localActionNotice = null
+        coroutineScope.launch {
+          val testResult =
+            geminiService.testConnection(
+              apiKeyOverride = candidateKey,
+              model = targetModelId,
+            )
+          testResult
+            .onSuccess {
+              AstrynSoundEngine.play(context, AstrynSoundEffect.SUCCESS)
+              apiKeyManager.recordConnectionSuccess(targetModelId)
+              isLocalActionError = false
+              localActionNotice =
+                if (testingUnsavedDraft) {
+                  "Connection verified for $targetModelId! Tap 'Save API Key' to save this key."
+                } else {
+                  "Connection verified! Live response received from $targetModelId."
                 }
             }
-          },
-          modifier = Modifier.weight(1f).testTag("api_key_test_connection_button"),
-        )
+            .onFailure { err ->
+              AstrynSoundEngine.play(context, AstrynSoundEffect.ERROR)
+              apiKeyManager.recordConnectionFailure(err, targetModelId)
+              isLocalActionError = true
+              localActionNotice =
+                "Connection test failed. Review the diagnostic message above or replace your key."
+            }
+        }
+      }
+
+      val saveButtonEnabled =
+        draftApiKey.trim().isNotEmpty() &&
+          configState.connectionStatus != ApiConnectionStatus.TESTING
+      val testButtonEnabled =
+        (configState.hasSavedKey ||
+          draftApiKey.trim().isNotEmpty() ||
+          GeminiService.hasBuiltInPlatformKey()) &&
+          configState.connectionStatus != ApiConnectionStatus.TESTING
+
+      BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        if (maxWidth < 360.dp) {
+          Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+          ) {
+            GlassButton(
+              text = "Save API Key",
+              leadingIcon = Icons.Outlined.Save,
+              variant = GlassButtonVariant.PRIMARY,
+              enabled = saveButtonEnabled,
+              onClick = onSaveApiKeyClick,
+              modifier = Modifier.fillMaxWidth().testTag("api_key_save_button"),
+            )
+            GlassButton(
+              text = "Test Connection",
+              leadingIcon = Icons.Outlined.NetworkCheck,
+              variant = GlassButtonVariant.SECONDARY,
+              isLoading = configState.connectionStatus == ApiConnectionStatus.TESTING,
+              enabled = testButtonEnabled,
+              onClick = onTestConnectionClick,
+              modifier = Modifier.fillMaxWidth().testTag("api_key_test_connection_button"),
+            )
+          }
+        } else {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+          ) {
+            GlassButton(
+              text = "Save API Key",
+              leadingIcon = Icons.Outlined.Save,
+              variant = GlassButtonVariant.PRIMARY,
+              enabled = saveButtonEnabled,
+              onClick = onSaveApiKeyClick,
+              modifier = Modifier.weight(1f).testTag("api_key_save_button"),
+            )
+            GlassButton(
+              text = "Test Connection",
+              leadingIcon = Icons.Outlined.NetworkCheck,
+              variant = GlassButtonVariant.SECONDARY,
+              isLoading = configState.connectionStatus == ApiConnectionStatus.TESTING,
+              enabled = testButtonEnabled,
+              onClick = onTestConnectionClick,
+              modifier = Modifier.weight(1f).testTag("api_key_test_connection_button"),
+            )
+          }
+        }
       }
 
       if (configState.hasSavedKey || draftApiKey.isNotEmpty()) {
@@ -778,7 +835,10 @@ fun AiProviderApiKeyPanel(
                   role = Role.RadioButton
                   selected = isSelected
                 }
-                .clickable { preferencesRepository.setSelectedModel(modelOption) }
+                .clickable {
+                  AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
+                  preferencesRepository.setSelectedModel(modelOption)
+                }
                 .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm)
                 .testTag("api_model_option_${modelOption.modelId}"),
             verticalAlignment = Alignment.CenterVertically,
@@ -837,7 +897,12 @@ fun AiProviderApiKeyPanel(
               shape = RoundedCornerShape(12.dp),
             )
             .clickable {
-              preferencesRepository.setWebSearchEnabled(!preferences.webSearchEnabled)
+              val nextEnabled = !preferences.webSearchEnabled
+              AstrynSoundEngine.play(
+                context,
+                if (nextEnabled) AstrynSoundEffect.TOGGLE_ON else AstrynSoundEffect.TOGGLE_OFF,
+              )
+              preferencesRepository.setWebSearchEnabled(nextEnabled)
             }
             .padding(horizontal = AppSpacing.md, vertical = AppSpacing.sm)
             .testTag("settings_web_search_toggle"),

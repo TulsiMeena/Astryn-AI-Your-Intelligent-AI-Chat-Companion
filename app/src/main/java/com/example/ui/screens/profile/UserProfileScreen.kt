@@ -970,7 +970,7 @@ fun UserProfileScreen(
                             preferencesRepository.updateUserEmail(updatedEmail, updatedToken)
                             isStatusError = false
                             statusBannerMessage =
-                              "Email ID updated to $updatedEmail & synced to Firebase ✓"
+                              "Email ID updated to $updatedEmail & synced to Astryn AI Cloud ✓"
                           }
                           .onFailure { err ->
                             val raw = err.message ?: "Could not update Email ID."

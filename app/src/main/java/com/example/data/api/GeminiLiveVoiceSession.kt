@@ -1523,7 +1523,11 @@ class GeminiLiveVoiceSession(
         return
       }
 
-    if (apiKey.isEmpty() || GeminiService.isVertexExpressApiKey(apiKey)) {
+    if (
+      apiKey.isEmpty() ||
+        (GeminiService.isVertexExpressApiKey(apiKey) &&
+          !GeminiService.prefersAiStudioEndpointForAqKey(apiKey))
+    ) {
       // Vertex AI Express Mode (`AQ.…`) keys use REST on `aiplatform.googleapis.com` rather than
       // AI Studio's `generativelanguage.googleapis.com` BidiGenerateContent WebSocket; switch
       // immediately to the Device SpeechRecognizer + Gemini REST + Android TTS voice pipeline.

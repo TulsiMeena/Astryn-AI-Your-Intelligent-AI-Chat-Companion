@@ -170,19 +170,49 @@ class GeminiService(
     const val DEFAULT_MAX_CONTEXT_TURNS = 30
     const val DEFAULT_CONTEXT_TOKEN_BUDGET = 24_000
 
+    private val aqKeyPrefersAiStudioEndpoint =
+      java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+
     /**
-     * Returns true when [apiKey] is a Google Cloud Vertex AI Express Mode key (`AQ.…`),
-     * which must be routed to `aiplatform.googleapis.com/v1/publishers/google/models/...`
-     * instead of `generativelanguage.googleapis.com/v1beta/models/...`.
+     * Returns true when [apiKey] uses Google's `AQ.…` key prefix (used by both Vertex AI Express
+     * Mode and newer Google AI Studio authorization keys).
      */
     fun isVertexExpressApiKey(apiKey: String): Boolean {
       return apiKey.trim().startsWith("AQ.")
     }
 
     /**
+     * Returns true when an `AQ.…` key has been verified to work against Google AI Studio's
+     * `generativelanguage.googleapis.com/v1beta` endpoint (rather than `aiplatform.googleapis.com`).
+     */
+    fun prefersAiStudioEndpointForAqKey(apiKey: String): Boolean {
+      val trimmed = apiKey.trim()
+      if (!trimmed.startsWith("AQ.")) return true
+      return aqKeyPrefersAiStudioEndpoint[trimmed.hashCode()] == true
+    }
+
+    /**
+     * Caches whether an `AQ.…` key authenticates against Google AI Studio (`generativelanguage`)
+     * or Vertex AI Express (`aiplatform`) so subsequent requests avoid redundant fallback hops.
+     */
+    fun markAqKeyEndpointPreference(apiKey: String, preferAiStudio: Boolean) {
+      val trimmed = apiKey.trim()
+      if (!trimmed.startsWith("AQ.")) return
+      aqKeyPrefersAiStudioEndpoint[trimmed.hashCode()] = preferAiStudio
+    }
+
+    internal fun clearAqEndpointPreferencesForTesting() {
+      aqKeyPrefersAiStudioEndpoint.clear()
+    }
+
+    private fun shouldRetryAqAlternateEndpoint(code: Int): Boolean {
+      return code == 400 || code == 401 || code == 403 || code == 404
+    }
+
+    /**
      * Resolves the official Google Gemini REST endpoint URL for the given [apiKey], [modelId],
      * and [action] (e.g. `generateContent`, `streamGenerateContent`, `countTokens`).
-     * - Google AI Studio keys (`AIza…`) -> `generativelanguage.googleapis.com/v1beta/models/{model}:{action}`
+     * - Google AI Studio keys (`AIza…`, or AI Studio `AQ.…` keys) -> `generativelanguage.googleapis.com/v1beta/models/{model}:{action}`
      * - Vertex AI Express Mode keys (`AQ.…`) -> `aiplatform.googleapis.com/v1/publishers/google/models/{model}:{action}`
      */
     fun resolveEndpointUrl(
@@ -190,8 +220,16 @@ class GeminiService(
       modelId: String,
       action: String,
       queryParams: String = "",
+      forceAiStudioEndpoint: Boolean = false,
+      forceVertexEndpoint: Boolean = false,
     ): String {
-      val base = if (isVertexExpressApiKey(apiKey)) VERTEX_EXPRESS_BASE_URL else BASE_URL
+      val useVertex =
+        when {
+          forceAiStudioEndpoint -> false
+          forceVertexEndpoint -> true
+          else -> isVertexExpressApiKey(apiKey) && !prefersAiStudioEndpointForAqKey(apiKey)
+        }
+      val base = if (useVertex) VERTEX_EXPRESS_BASE_URL else BASE_URL
       return "$base/models/$modelId:$action$queryParams"
     }
 
@@ -1008,6 +1046,8 @@ class GeminiService(
     flow {
       var activeApiKey = apiKeyProvider()
       var triedFallbackKey = false
+      var aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
+      var triedAlternateAqEndpoint = false
       val safeModel = validateModelId(model)
       var useWebGrounding = enableWebGrounding
       var useThinkingConfig = true
@@ -1021,12 +1061,15 @@ class GeminiService(
 
       while (true) {
         val activeModelId = safeModel
+        val isAqKey = isVertexExpressApiKey(activeApiKey)
         val url =
           resolveEndpointUrl(
             apiKey = activeApiKey,
             modelId = activeModelId,
             action = "streamGenerateContent",
             queryParams = "?alt=sse",
+            forceAiStudioEndpoint = isAqKey && aqForceAiStudio,
+            forceVertexEndpoint = isAqKey && !aqForceAiStudio,
           )
         val contextMetadata =
           buildRequestWithContextMetadata(
@@ -1100,6 +1143,15 @@ class GeminiService(
               continue
             }
 
+            // Google AI Studio now issues `AQ.` authorization keys that authenticate against
+            // `generativelanguage.googleapis.com/v1beta` while Vertex Express `AQ.` keys use
+            // `aiplatform.googleapis.com`. Automatically flip hosts once on auth/service rejection.
+            if (isAqKey && !triedAlternateAqEndpoint && shouldRetryAqAlternateEndpoint(code)) {
+              aqForceAiStudio = !aqForceAiStudio
+              triedAlternateAqEndpoint = true
+              continue
+            }
+
             if (
               code == 401 ||
                 code == 403 ||
@@ -1120,6 +1172,8 @@ class GeminiService(
               if (!fallbackKey.isNullOrBlank()) {
                 activeApiKey = fallbackKey
                 triedFallbackKey = true
+                aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
+                triedAlternateAqEndpoint = false
                 continue
               }
             }
@@ -1130,6 +1184,10 @@ class GeminiService(
               modelId = activeModelId,
               retryAfterHeader = retryAfterHeader,
             )
+          }
+
+          if (isAqKey) {
+            markAqKeyEndpointPreference(activeApiKey, preferAiStudio = aqForceAiStudio)
           }
 
           val body = response.body ?: throw GeminiException.EmptyResponse
@@ -1455,12 +1513,15 @@ class GeminiService(
 
       var activeApiKey = apiKeyProvider()
       var triedFallbackKey = false
+      var aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
+      var triedAlternateAqEndpoint = false
       var useWebGrounding = enableWebGrounding
       var useThinkingConfig = true
 
       while (attempt <= maxAttempts) {
         try {
           val safeModel = validateModelId(model)
+          val isAqKey = isVertexExpressApiKey(activeApiKey)
           val payloadJson =
             buildRequestWithContextMetadata(
               history = history,
@@ -1479,6 +1540,8 @@ class GeminiService(
               apiKey = activeApiKey,
               modelId = safeModel,
               action = "generateContent",
+              forceAiStudioEndpoint = isAqKey && aqForceAiStudio,
+              forceVertexEndpoint = isAqKey && !aqForceAiStudio,
             )
           val requestBody = payloadJson.toRequestBody(JSON_MEDIA_TYPE.toMediaType())
           val request =
@@ -1523,6 +1586,12 @@ class GeminiService(
               continue
             }
 
+            if (isAqKey && !triedAlternateAqEndpoint && shouldRetryAqAlternateEndpoint(code)) {
+              aqForceAiStudio = !aqForceAiStudio
+              triedAlternateAqEndpoint = true
+              continue
+            }
+
             if (
               code == 401 ||
                 code == 403 ||
@@ -1543,6 +1612,8 @@ class GeminiService(
               if (!fallbackKey.isNullOrBlank()) {
                 activeApiKey = fallbackKey
                 triedFallbackKey = true
+                aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
+                triedAlternateAqEndpoint = false
                 continue
               }
             }
@@ -1553,6 +1624,10 @@ class GeminiService(
               modelId = safeModel,
               retryAfterHeader = retryAfterHeader,
             )
+          }
+
+          if (isAqKey) {
+            markAqKeyEndpointPreference(activeApiKey, preferAiStudio = aqForceAiStudio)
           }
 
           val rawBody = response.body?.string() ?: throw GeminiException.EmptyResponse
@@ -1621,7 +1696,10 @@ class GeminiService(
    * Lists `generateContent`-capable Gemini models available for a Google AI Studio (`AIza…`) key
    * via `GET /v1beta/models`. Never logs or returns the API key.
    */
-  suspend fun listAvailableModels(apiKeyOverride: String? = null): Result<List<String>> =
+  suspend fun listAvailableModels(
+    apiKeyOverride: String? = null,
+    forceAiStudioEndpoint: Boolean = false,
+  ): Result<List<String>> =
     withContext(ioDispatcher) {
       try {
         val candidateKey =
@@ -1629,7 +1707,11 @@ class GeminiService(
         if (candidateKey.isBlank()) {
           return@withContext Result.failure(GeminiException.MissingApiKey)
         }
-        if (isVertexExpressApiKey(candidateKey)) {
+        if (
+          !forceAiStudioEndpoint &&
+            isVertexExpressApiKey(candidateKey) &&
+            !prefersAiStudioEndpointForAqKey(candidateKey)
+        ) {
           return@withContext Result.success(
             listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite")
           )
@@ -1713,14 +1795,19 @@ class GeminiService(
         val safeModel = validateModelId(model)
         val isProModel = safeModel.contains("pro", ignoreCase = true)
         var includeThinkingDisable = !isProModel
-        val url =
-          resolveEndpointUrl(
-            apiKey = candidateKey,
-            modelId = safeModel,
-            action = "generateContent",
-          )
+        val isAqKey = isVertexExpressApiKey(candidateKey)
+        var aqForceAiStudio = prefersAiStudioEndpointForAqKey(candidateKey)
+        var triedAlternateAqEndpoint = false
 
         while (true) {
+          val url =
+            resolveEndpointUrl(
+              apiKey = candidateKey,
+              modelId = safeModel,
+              action = "generateContent",
+              forceAiStudioEndpoint = isAqKey && aqForceAiStudio,
+              forceVertexEndpoint = isAqKey && !aqForceAiStudio,
+            )
           val partObj = JSONObject().put("text", "Reply with OK")
           val partsArray = JSONArray().put(partObj)
           val contentObj = JSONObject().put("role", "user").put("parts", partsArray)
@@ -1764,8 +1851,18 @@ class GeminiService(
                 continue
               }
 
-              if (code == 404 && !isVertexExpressApiKey(candidateKey)) {
-                val available = listAvailableModels(candidateKey).getOrNull().orEmpty()
+              if (isAqKey && !triedAlternateAqEndpoint && shouldRetryAqAlternateEndpoint(code)) {
+                aqForceAiStudio = !aqForceAiStudio
+                triedAlternateAqEndpoint = true
+                continue
+              }
+
+              if (code == 404 && (!isAqKey || aqForceAiStudio)) {
+                val available =
+                  listAvailableModels(
+                    apiKeyOverride = candidateKey,
+                    forceAiStudioEndpoint = aqForceAiStudio,
+                  ).getOrNull().orEmpty()
                 val recommended =
                   available.filter { it.startsWith("gemini-2.5", ignoreCase = true) }.take(3)
                 val serverDetail =
@@ -1794,6 +1891,10 @@ class GeminiService(
                 modelId = safeModel,
                 retryAfterHeader = retryAfterHeader,
               )
+            }
+
+            if (isAqKey) {
+              markAqKeyEndpointPreference(candidateKey, preferAiStudio = aqForceAiStudio)
             }
 
             val rawBody = response.body?.string() ?: throw GeminiException.EmptyResponse

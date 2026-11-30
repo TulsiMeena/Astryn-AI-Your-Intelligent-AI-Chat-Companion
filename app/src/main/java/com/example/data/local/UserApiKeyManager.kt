@@ -48,7 +48,7 @@ enum class ApiConnectionStatus(
     isError = false,
   ),
   AUTH_ERROR(
-    label = "Authentication Failed (HTTP 401)",
+    label = "Invalid / Unauthorized Key",
     isHealthy = false,
     isError = true,
   ),
