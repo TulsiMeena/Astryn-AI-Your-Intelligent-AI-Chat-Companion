@@ -173,6 +173,13 @@ class GeminiService(
     private val aqKeyPrefersAiStudioEndpoint =
       java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
 
+    private val deprecatedModelFallbackCache =
+      java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    private val SUGGESTED_REPLACEMENT_MODEL_REGEX = Regex("""models/([a-zA-Z0-9._\-]{3,64})""")
+
+    private const val LATEST_PRO_FALLBACK_MODEL = "gemini-3.1-pro-preview"
+
     /**
      * Returns true when [apiKey] uses Google's `AQ.…` key prefix (used by both Vertex AI Express
      * Mode and newer Google AI Studio authorization keys).
@@ -203,10 +210,80 @@ class GeminiService(
 
     internal fun clearAqEndpointPreferencesForTesting() {
       aqKeyPrefersAiStudioEndpoint.clear()
+      deprecatedModelFallbackCache.clear()
     }
 
     private fun shouldRetryAqAlternateEndpoint(code: Int): Boolean {
       return code == 400 || code == 401 || code == 403 || code == 404
+    }
+
+    private fun isTextGenerationChatModelId(modelId: String): Boolean {
+      val lower = modelId.lowercase(java.util.Locale.ROOT)
+      if (!lower.startsWith("gemini-")) return false
+      return !lower.contains("tts") &&
+        !lower.contains("embedding") &&
+        !lower.contains("imagen") &&
+        !lower.contains("veo") &&
+        !lower.contains("audio") &&
+        !lower.contains("robotics") &&
+        !lower.contains("computer-use")
+    }
+
+    internal fun isDeprecatedOrUnavailableModelMessage(errorBody: String): Boolean {
+      return errorBody.contains("no longer available", ignoreCase = true) ||
+        errorBody.contains("deprecated", ignoreCase = true) ||
+        errorBody.contains("retired", ignoreCase = true) ||
+        errorBody.contains("please update your code to use models/", ignoreCase = true)
+    }
+
+    internal fun resolveEffectiveModelIdForKey(apiKey: String, requestedModelId: String): String {
+      return deprecatedModelFallbackCache["${apiKey.trim().hashCode()}:$requestedModelId"]
+        ?: requestedModelId
+    }
+
+    internal fun rememberDeprecatedModelFallback(
+      apiKey: String,
+      originalModelId: String,
+      workingModelId: String,
+    ) {
+      if (originalModelId == workingModelId) return
+      deprecatedModelFallbackCache["${apiKey.trim().hashCode()}:$originalModelId"] = workingModelId
+    }
+
+    /**
+     * Resolves an automatic fallback model when Google returns HTTP 404 for a deprecated or
+     * restricted model (for example `gemini-2.5-pro` -> `gemini-3.1-pro-preview` -> `gemini-2.5-flash`).
+     */
+    internal fun resolveDeprecatedModelFallback(
+      failedModelId: String,
+      errorBody: String,
+      alreadyTriedModels: Set<String>,
+    ): String? {
+      for (match in SUGGESTED_REPLACEMENT_MODEL_REGEX.findAll(errorBody)) {
+        val suggested = match.groupValues[1].trim()
+        if (
+          suggested.isNotBlank() &&
+            !suggested.equals(failedModelId, ignoreCase = true) &&
+            suggested !in alreadyTriedModels &&
+            isTextGenerationChatModelId(suggested)
+        ) {
+          return suggested
+        }
+      }
+      if (
+        failedModelId.contains("pro", ignoreCase = true) &&
+          !failedModelId.equals(LATEST_PRO_FALLBACK_MODEL, ignoreCase = true) &&
+          LATEST_PRO_FALLBACK_MODEL !in alreadyTriedModels
+      ) {
+        return LATEST_PRO_FALLBACK_MODEL
+      }
+      if (
+        !failedModelId.equals(DEFAULT_MODEL, ignoreCase = true) &&
+          DEFAULT_MODEL !in alreadyTriedModels
+      ) {
+        return DEFAULT_MODEL
+      }
+      return null
     }
 
     /**
@@ -1048,7 +1125,9 @@ class GeminiService(
       var triedFallbackKey = false
       var aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
       var triedAlternateAqEndpoint = false
-      val safeModel = validateModelId(model)
+      val requestedSafeModel = validateModelId(model)
+      var activeModelId = resolveEffectiveModelIdForKey(activeApiKey, requestedSafeModel)
+      val triedModels = LinkedHashSet<String>().apply { add(activeModelId) }
       var useWebGrounding = enableWebGrounding
       var useThinkingConfig = true
 
@@ -1060,7 +1139,6 @@ class GeminiService(
       var resolvedIntentResult = precomputedIntentResult
 
       while (true) {
-        val activeModelId = safeModel
         val isAqKey = isVertexExpressApiKey(activeApiKey)
         val url =
           resolveEndpointUrl(
@@ -1152,6 +1230,22 @@ class GeminiService(
               continue
             }
 
+            // If the selected model (e.g. gemini-2.5-pro) is deprecated or unavailable for this key
+            // (HTTP 404), automatically fall back to the server-recommended replacement or Flash.
+            if (code == 404) {
+              val fallbackModel =
+                resolveDeprecatedModelFallback(
+                  failedModelId = activeModelId,
+                  errorBody = errorBody,
+                  alreadyTriedModels = triedModels,
+                )
+              if (!fallbackModel.isNullOrBlank()) {
+                activeModelId = fallbackModel
+                triedModels.add(fallbackModel)
+                continue
+              }
+            }
+
             if (
               code == 401 ||
                 code == 403 ||
@@ -1188,6 +1282,9 @@ class GeminiService(
 
           if (isAqKey) {
             markAqKeyEndpointPreference(activeApiKey, preferAiStudio = aqForceAiStudio)
+          }
+          if (activeModelId != requestedSafeModel) {
+            rememberDeprecatedModelFallback(activeApiKey, requestedSafeModel, activeModelId)
           }
 
           val body = response.body ?: throw GeminiException.EmptyResponse
@@ -1515,12 +1612,15 @@ class GeminiService(
       var triedFallbackKey = false
       var aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
       var triedAlternateAqEndpoint = false
+      val requestedSafeModel = validateModelId(model)
+      var activeModelId = resolveEffectiveModelIdForKey(activeApiKey, requestedSafeModel)
+      val triedModels = LinkedHashSet<String>().apply { add(activeModelId) }
       var useWebGrounding = enableWebGrounding
       var useThinkingConfig = true
 
       while (attempt <= maxAttempts) {
         try {
-          val safeModel = validateModelId(model)
+          val safeModel = activeModelId
           val isAqKey = isVertexExpressApiKey(activeApiKey)
           val payloadJson =
             buildRequestWithContextMetadata(
@@ -1592,6 +1692,20 @@ class GeminiService(
               continue
             }
 
+            if (code == 404) {
+              val fallbackModel =
+                resolveDeprecatedModelFallback(
+                  failedModelId = activeModelId,
+                  errorBody = errorBody,
+                  alreadyTriedModels = triedModels,
+                )
+              if (!fallbackModel.isNullOrBlank()) {
+                activeModelId = fallbackModel
+                triedModels.add(fallbackModel)
+                continue
+              }
+            }
+
             if (
               code == 401 ||
                 code == 403 ||
@@ -1628,6 +1742,9 @@ class GeminiService(
 
           if (isAqKey) {
             markAqKeyEndpointPreference(activeApiKey, preferAiStudio = aqForceAiStudio)
+          }
+          if (activeModelId != requestedSafeModel) {
+            rememberDeprecatedModelFallback(activeApiKey, requestedSafeModel, activeModelId)
           }
 
           val rawBody = response.body?.string() ?: throw GeminiException.EmptyResponse
@@ -1779,6 +1896,7 @@ class GeminiService(
   suspend fun testConnection(
     apiKeyOverride: String? = null,
     model: String = defaultModel,
+    onResolvedModelId: ((String) -> Unit)? = null,
   ): Result<String> =
     withContext(ioDispatcher) {
       try {
@@ -1792,18 +1910,21 @@ class GeminiService(
           return@withContext Result.failure(GeminiException.MissingApiKey)
         }
 
-        val safeModel = validateModelId(model)
-        val isProModel = safeModel.contains("pro", ignoreCase = true)
-        var includeThinkingDisable = !isProModel
+        val requestedSafeModel = validateModelId(model)
+        var activeModelId = resolveEffectiveModelIdForKey(candidateKey, requestedSafeModel)
+        val triedModels = LinkedHashSet<String>().apply { add(activeModelId) }
+        var disableThinkingFallback = false
         val isAqKey = isVertexExpressApiKey(candidateKey)
         var aqForceAiStudio = prefersAiStudioEndpointForAqKey(candidateKey)
         var triedAlternateAqEndpoint = false
 
         while (true) {
+          val isProModel = activeModelId.contains("pro", ignoreCase = true)
+          val includeThinkingDisable = !isProModel && !disableThinkingFallback
           val url =
             resolveEndpointUrl(
               apiKey = candidateKey,
-              modelId = safeModel,
+              modelId = activeModelId,
               action = "generateContent",
               forceAiStudioEndpoint = isAqKey && aqForceAiStudio,
               forceVertexEndpoint = isAqKey && !aqForceAiStudio,
@@ -1847,7 +1968,7 @@ class GeminiService(
                     errorBody.contains("thinkingBudget", ignoreCase = true) ||
                     errorBody.contains("thinking_budget", ignoreCase = true))
               ) {
-                includeThinkingDisable = false
+                disableThinkingFallback = true
                 continue
               }
 
@@ -1857,6 +1978,28 @@ class GeminiService(
                 continue
               }
 
+              // Automatically migrate deprecated/unavailable models (such as gemini-2.5-pro for
+              // newer accounts) to Google's suggested replacement or gemini-2.5-flash so valid
+              // keys connect cleanly without forcing manual troubleshooting.
+              if (
+                code == 404 &&
+                  (isDeprecatedOrUnavailableModelMessage(errorBody) ||
+                    !activeModelId.equals(DEFAULT_MODEL, ignoreCase = true))
+              ) {
+                val fallbackModel =
+                  resolveDeprecatedModelFallback(
+                    failedModelId = activeModelId,
+                    errorBody = errorBody,
+                    alreadyTriedModels = triedModels,
+                  )
+                if (!fallbackModel.isNullOrBlank()) {
+                  activeModelId = fallbackModel
+                  triedModels.add(fallbackModel)
+                  disableThinkingFallback = false
+                  continue
+                }
+              }
+
               if (code == 404 && (!isAqKey || aqForceAiStudio)) {
                 val available =
                   listAvailableModels(
@@ -1864,7 +2007,19 @@ class GeminiService(
                     forceAiStudioEndpoint = aqForceAiStudio,
                   ).getOrNull().orEmpty()
                 val recommended =
-                  available.filter { it.startsWith("gemini-2.5", ignoreCase = true) }.take(3)
+                  available
+                    .filter {
+                      (it.startsWith("gemini-2.5", ignoreCase = true) ||
+                        it.startsWith("gemini-3", ignoreCase = true)) &&
+                        isTextGenerationChatModelId(it)
+                    }
+                    .ifEmpty {
+                      available.filter {
+                        it.startsWith("gemini-2.5", ignoreCase = true) ||
+                          it.startsWith("gemini-3", ignoreCase = true)
+                      }
+                    }
+                    .take(4)
                 val serverDetail =
                   try {
                     SafeDiagnosticLogger.redactSecrets(
@@ -1880,7 +2035,7 @@ class GeminiService(
                     ""
                   }
                 throw GeminiException.UnsupportedModel(
-                  modelId = safeModel,
+                  modelId = activeModelId,
                   detail = (serverDetail + suffix).trim(),
                 )
               }
@@ -1888,7 +2043,7 @@ class GeminiService(
               handleHttpError(
                 code = code,
                 errorBody = errorBody,
-                modelId = safeModel,
+                modelId = activeModelId,
                 retryAfterHeader = retryAfterHeader,
               )
             }
@@ -1896,9 +2051,13 @@ class GeminiService(
             if (isAqKey) {
               markAqKeyEndpointPreference(candidateKey, preferAiStudio = aqForceAiStudio)
             }
+            if (activeModelId != requestedSafeModel) {
+              rememberDeprecatedModelFallback(candidateKey, requestedSafeModel, activeModelId)
+            }
+            onResolvedModelId?.invoke(activeModelId)
 
             val rawBody = response.body?.string() ?: throw GeminiException.EmptyResponse
-            val responseText = parseSsePayloadChunk(rawBody, modelId = safeModel).trim()
+            val responseText = parseSsePayloadChunk(rawBody, modelId = activeModelId).trim()
             if (responseText.isBlank()) {
               throw GeminiException.EmptyResponse
             }

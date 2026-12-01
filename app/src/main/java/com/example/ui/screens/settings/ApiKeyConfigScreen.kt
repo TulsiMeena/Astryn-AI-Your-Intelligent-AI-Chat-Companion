@@ -294,114 +294,133 @@ fun AiProviderApiKeyPanel(
       // -------------------------------------------------------------------
       // 2. Provider Badge & Live Connection Status Pill
       // -------------------------------------------------------------------
-      Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Column(
-          modifier = Modifier.weight(1f),
-          verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-          Text(
-            text = "AI PROVIDER",
-            style = MaterialTheme.typography.labelSmall,
-            color = glass.textMuted,
-            fontWeight = FontWeight.SemiBold,
-          )
-          Text(
-            text = configState.providerName,
-            style = MaterialTheme.typography.bodyMedium,
-            color = glass.textPrimary,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.testTag("api_provider_name"),
-          )
+      val status = configState.connectionStatus
+      val (badgeBg, badgeBorder, badgeTextTint) =
+        when {
+          status == ApiConnectionStatus.CONNECTED ->
+            Triple(
+              glass.statusSuccess.copy(alpha = 0.16f),
+              glass.statusSuccess,
+              glass.statusSuccess,
+            )
+          status == ApiConnectionStatus.SAVED_UNTESTED ||
+            status == ApiConnectionStatus.TESTING ->
+            Triple(
+              glass.accentPrimary.copy(alpha = 0.16f),
+              glass.accentCyan,
+              glass.accentCyan,
+            )
+          status.isError ->
+            Triple(
+              glass.statusError.copy(alpha = 0.16f),
+              glass.statusError,
+              glass.statusError,
+            )
+          else ->
+            Triple(
+              glass.statusWarning.copy(alpha = 0.16f),
+              glass.statusWarning,
+              glass.statusWarning,
+            )
         }
 
-        val status = configState.connectionStatus
-        val (badgeBg, badgeBorder, badgeTextTint) =
-          when {
-            status == ApiConnectionStatus.CONNECTED ->
-              Triple(
-                glass.statusSuccess.copy(alpha = 0.16f),
-                glass.statusSuccess,
-                glass.statusSuccess,
-              )
-            status == ApiConnectionStatus.SAVED_UNTESTED ||
-              status == ApiConnectionStatus.TESTING ->
-              Triple(
-                glass.accentPrimary.copy(alpha = 0.16f),
-                glass.accentCyan,
-                glass.accentCyan,
-              )
-            status.isError ->
-              Triple(
-                glass.statusError.copy(alpha = 0.16f),
-                glass.statusError,
-                glass.statusError,
-              )
-            else ->
-              Triple(
-                glass.statusWarning.copy(alpha = 0.16f),
-                glass.statusWarning,
-                glass.statusWarning,
-              )
+      BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val stackHeaderVertically = maxWidth < 420.dp
+        val providerBlock: @Composable () -> Unit = {
+          Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+              text = "AI PROVIDER",
+              style = MaterialTheme.typography.labelSmall,
+              color = glass.textMuted,
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              softWrap = false,
+            )
+            Text(
+              text = configState.providerName,
+              style = MaterialTheme.typography.bodyMedium,
+              color = glass.textPrimary,
+              fontWeight = FontWeight.Bold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.testTag("api_provider_name"),
+            )
           }
+        }
+        val statusPillBlock: @Composable () -> Unit = {
+          Row(
+            modifier =
+              Modifier.clip(AppRadius.shapePill)
+                .background(badgeBg)
+                .border(AppBorder.hairline, badgeBorder, AppRadius.shapePill)
+                .padding(horizontal = AppSpacing.sm, vertical = 5.dp)
+                .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+                .testTag("api_connection_status_badge"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+          ) {
+            when {
+              status == ApiConnectionStatus.TESTING -> {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(12.dp),
+                  color = badgeTextTint,
+                  strokeWidth = 1.6.dp,
+                )
+              }
+              status == ApiConnectionStatus.CONNECTED -> {
+                Icon(
+                  imageVector = Icons.Outlined.CheckCircle,
+                  contentDescription = null,
+                  tint = badgeTextTint,
+                  modifier = Modifier.size(14.dp),
+                )
+              }
+              status.isError -> {
+                Icon(
+                  imageVector = Icons.Outlined.ErrorOutline,
+                  contentDescription = null,
+                  tint = badgeTextTint,
+                  modifier = Modifier.size(14.dp),
+                )
+              }
+              else -> {
+                Icon(
+                  imageVector = Icons.Outlined.WarningAmber,
+                  contentDescription = null,
+                  tint = badgeTextTint,
+                  modifier = Modifier.size(14.dp),
+                )
+              }
+            }
+            Text(
+              text = status.label,
+              style = MaterialTheme.typography.labelSmall,
+              color = badgeTextTint,
+              fontWeight = FontWeight.Bold,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
 
-        Row(
-          modifier =
-            Modifier.clip(AppRadius.shapePill)
-              .background(badgeBg)
-              .border(AppBorder.hairline, badgeBorder, AppRadius.shapePill)
-              .padding(horizontal = AppSpacing.sm, vertical = 5.dp)
-              .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
-              .testTag("api_connection_status_badge"),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-          when {
-            status == ApiConnectionStatus.TESTING -> {
-              CircularProgressIndicator(
-                modifier = Modifier.size(12.dp),
-                color = badgeTextTint,
-                strokeWidth = 1.6.dp,
-              )
-            }
-            status == ApiConnectionStatus.CONNECTED -> {
-              Icon(
-                imageVector = Icons.Outlined.CheckCircle,
-                contentDescription = null,
-                tint = badgeTextTint,
-                modifier = Modifier.size(14.dp),
-              )
-            }
-            status.isError -> {
-              Icon(
-                imageVector = Icons.Outlined.ErrorOutline,
-                contentDescription = null,
-                tint = badgeTextTint,
-                modifier = Modifier.size(14.dp),
-              )
-            }
-            else -> {
-              Icon(
-                imageVector = Icons.Outlined.WarningAmber,
-                contentDescription = null,
-                tint = badgeTextTint,
-                modifier = Modifier.size(14.dp),
-              )
-            }
+        if (stackHeaderVertically) {
+          Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(AppSpacing.xs),
+          ) {
+            providerBlock()
+            statusPillBlock()
           }
-          Text(
-            text = status.label,
-            style = MaterialTheme.typography.labelSmall,
-            color = badgeTextTint,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-          )
+        } else {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            providerBlock()
+            Spacer(modifier = Modifier.width(AppSpacing.sm))
+            statusPillBlock()
+          }
         }
       }
 
@@ -677,21 +696,33 @@ fun AiProviderApiKeyPanel(
         apiKeyManager.markTesting(targetModelId)
         localActionNotice = null
         coroutineScope.launch {
+          var verifiedModelId = targetModelId
           val testResult =
             geminiService.testConnection(
               apiKeyOverride = candidateKey,
               model = targetModelId,
+              onResolvedModelId = { resolved -> verifiedModelId = resolved },
             )
           testResult
             .onSuccess {
               AstrynSoundEngine.play(context, AstrynSoundEffect.SUCCESS)
-              apiKeyManager.recordConnectionSuccess(targetModelId)
+              if (verifiedModelId != targetModelId) {
+                preferencesRepository.setSelectedModel(
+                  GeminiModelOption.fromModelIdOrNameSafe(verifiedModelId)
+                )
+              }
+              apiKeyManager.recordConnectionSuccess(verifiedModelId)
               isLocalActionError = false
               localActionNotice =
-                if (testingUnsavedDraft) {
-                  "Connection verified for $targetModelId! Tap 'Save API Key' to save this key."
-                } else {
-                  "Connection verified! Live response received from $targetModelId."
+                when {
+                  testingUnsavedDraft && verifiedModelId != targetModelId ->
+                    "Connection verified! Auto-switched from $targetModelId to $verifiedModelId. Tap 'Save API Key' to save."
+                  testingUnsavedDraft ->
+                    "Connection verified for $verifiedModelId! Tap 'Save API Key' to save this key."
+                  verifiedModelId != targetModelId ->
+                    "Connection verified! Auto-switched from unavailable $targetModelId to $verifiedModelId."
+                  else ->
+                    "Connection verified! Live response received from $verifiedModelId."
                 }
             }
             .onFailure { err ->

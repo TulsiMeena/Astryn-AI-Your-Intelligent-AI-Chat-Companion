@@ -313,17 +313,23 @@ enum class GeminiModelOption(
     badge = "Recommended",
     description = "Fast, balanced multimodal intelligence for everyday reasoning, writing, and chat.",
   ),
-  PRO_2_5(
-    modelId = "gemini-2.5-pro",
-    displayName = "Gemini 2.5 Pro",
-    badge = "Deep Reasoning",
-    description = "Advanced capability for complex coding, architecture, and deep analysis.",
+  PRO_3_1(
+    modelId = "gemini-3.1-pro-preview",
+    displayName = "Gemini 3.1 Pro",
+    badge = "Latest Pro",
+    description = "Latest Google flagship reasoning model for complex coding, architecture, and deep analysis.",
   ),
   FLASH_LITE_2_5(
     modelId = "gemini-2.5-flash-lite",
     displayName = "Gemini 2.5 Flash Lite",
     badge = "Low Latency",
     description = "High-efficiency model optimized for rapid answers and quick summaries.",
+  ),
+  PRO_2_5(
+    modelId = "gemini-2.5-pro",
+    displayName = "Gemini 2.5 Pro",
+    badge = "Legacy Pro",
+    description = "Earlier Pro model (auto-switches to Gemini 3.1 Pro or 2.5 Flash on newer keys).",
   );
 
   companion object {

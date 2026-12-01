@@ -579,8 +579,13 @@ class UserApiKeyManager(
         val detailSuffix = if (cleanDetail.isNotBlank()) " ($cleanDetail)" else ""
         when (throwable.statusCode) {
           403 ->
-            ApiConnectionStatus.RESTRICTED_ERROR to
-              "HTTP 403 Permission Denied: Your key is restricted or the Gemini / Vertex AI API is disabled for its project.$detailSuffix Check key restrictions in Google AI Studio or Google Cloud Console."
+            if (cleanDetail.contains("leaked", ignoreCase = true)) {
+              ApiConnectionStatus.RESTRICTED_ERROR to
+                "HTTP 403 Key Revoked (Leaked): Google permanently disabled this API key because it was reported as leaked. Generate a brand-new key in Google AI Studio (or use an active AQ.… key) and paste it below."
+            } else {
+              ApiConnectionStatus.RESTRICTED_ERROR to
+                "HTTP 403 Permission Denied: Your key is restricted or the Gemini / Vertex AI API is disabled for its project.$detailSuffix Check key restrictions in Google AI Studio or Google Cloud Console."
+            }
           400 ->
             ApiConnectionStatus.AUTH_ERROR to
               "HTTP 400 Invalid API Key: Google rejected this key as invalid.$detailSuffix Verify that you copied the full AIza… (Google AI Studio) or AQ.… (Vertex AI Express) key."
