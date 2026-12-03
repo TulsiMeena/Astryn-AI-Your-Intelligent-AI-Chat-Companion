@@ -624,9 +624,23 @@ class UserApiKeyManager(
         ApiConnectionStatus.INVALID_REQUEST_ERROR to
           "Incomplete Response: The model responded without readable text for $modelId. Try testing again or switch to Gemini 2.5 Flash."
 
-      else ->
-        ApiConnectionStatus.NETWORK_ERROR to
-          "Connection test failed: ${SafeDiagnosticLogger.redactSecrets(throwable.message ?: "Unexpected service error")}."
+      is GeminiException.ServerError ->
+        if (throwable.statusCode == 503) {
+          ApiConnectionStatus.NETWORK_ERROR to
+            "HTTP 503 Server Busy: Your key is valid, but Google's $modelId server is temporarily experiencing high demand. Wait a few seconds or switch to Gemini 2.5 Flash Lite."
+        } else {
+          val cleanMsg = SafeDiagnosticLogger.redactSecrets(throwable.detail).trim().trimEnd('.')
+          ApiConnectionStatus.NETWORK_ERROR to
+            "HTTP ${throwable.statusCode} Server Error: Your key reached Google, but the service returned an error${if (cleanMsg.isNotBlank()) " ($cleanMsg)" else ""}. Please try again."
+        }
+
+      else -> {
+        val cleanMsg =
+          SafeDiagnosticLogger.redactSecrets(throwable.message ?: "Unexpected service error")
+            .trim()
+            .trimEnd('.')
+        ApiConnectionStatus.NETWORK_ERROR to "Connection test failed: $cleanMsg."
+      }
     }
   }
 

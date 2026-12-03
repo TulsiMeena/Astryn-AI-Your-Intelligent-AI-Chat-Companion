@@ -179,6 +179,14 @@ class GeminiService(
     private val SUGGESTED_REPLACEMENT_MODEL_REGEX = Regex("""models/([a-zA-Z0-9._\-]{3,64})""")
 
     private const val LATEST_PRO_FALLBACK_MODEL = "gemini-3.1-pro-preview"
+    private val FREE_TIER_SAFE_FALLBACK_MODELS =
+      listOf(
+        DEFAULT_MODEL,
+        "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
+        LATEST_PRO_FALLBACK_MODEL,
+      )
 
     /**
      * Returns true when [apiKey] uses Google's `AQ.…` key prefix (used by both Vertex AI Express
@@ -217,6 +225,14 @@ class GeminiService(
       return code == 400 || code == 401 || code == 403 || code == 404
     }
 
+    private fun isVertexServiceDisabledError(code: Int, errorBody: String): Boolean {
+      if (code != 403) return false
+      return errorBody.contains("aiplatform.googleapis.com", ignoreCase = true) ||
+        errorBody.contains("Agent Platform API", ignoreCase = true) ||
+        errorBody.contains("SERVICE_DISABLED", ignoreCase = true) ||
+        errorBody.contains("has not been used in project", ignoreCase = true)
+    }
+
     private fun isTextGenerationChatModelId(modelId: String): Boolean {
       val lower = modelId.lowercase(java.util.Locale.ROOT)
       if (!lower.startsWith("gemini-")) return false
@@ -226,7 +242,8 @@ class GeminiService(
         !lower.contains("veo") &&
         !lower.contains("audio") &&
         !lower.contains("robotics") &&
-        !lower.contains("computer-use")
+        !lower.contains("computer-use") &&
+        !lower.contains("image")
     }
 
     internal fun isDeprecatedOrUnavailableModelMessage(errorBody: String): Boolean {
@@ -251,14 +268,40 @@ class GeminiService(
     }
 
     /**
-     * Resolves an automatic fallback model when Google returns HTTP 404 for a deprecated or
-     * restricted model (for example `gemini-2.5-pro` -> `gemini-3.1-pro-preview` -> `gemini-2.5-flash`).
+     * Resolves an automatic fallback model when Google returns HTTP 404 (deprecated/unavailable),
+     * HTTP 429 (model-specific quota/limit 0 such as Pro preview on free tier), or an empty
+     * thinking-starved response.
+     *
+     * Prioritizes reliable, free-tier-capable Flash models before preview/Pro models so free-tier
+     * Google AI Studio keys always connect and chat smoothly without stalling on `limit: 0` quotas.
      */
     internal fun resolveDeprecatedModelFallback(
       failedModelId: String,
       errorBody: String,
       alreadyTriedModels: Set<String>,
+      preferFlashFirst: Boolean = true,
     ): String? {
+      if (!preferFlashFirst) {
+        for (match in SUGGESTED_REPLACEMENT_MODEL_REGEX.findAll(errorBody)) {
+          val suggested = match.groupValues[1].trim()
+          if (
+            suggested.isNotBlank() &&
+              !suggested.equals(failedModelId, ignoreCase = true) &&
+              suggested !in alreadyTriedModels &&
+              isTextGenerationChatModelId(suggested)
+          ) {
+            return suggested
+          }
+        }
+      }
+      for (candidate in FREE_TIER_SAFE_FALLBACK_MODELS) {
+        if (
+          !candidate.equals(failedModelId, ignoreCase = true) &&
+            candidate !in alreadyTriedModels
+        ) {
+          return candidate
+        }
+      }
       for (match in SUGGESTED_REPLACEMENT_MODEL_REGEX.findAll(errorBody)) {
         val suggested = match.groupValues[1].trim()
         if (
@@ -270,20 +313,28 @@ class GeminiService(
           return suggested
         }
       }
-      if (
-        failedModelId.contains("pro", ignoreCase = true) &&
-          !failedModelId.equals(LATEST_PRO_FALLBACK_MODEL, ignoreCase = true) &&
-          LATEST_PRO_FALLBACK_MODEL !in alreadyTriedModels
-      ) {
-        return LATEST_PRO_FALLBACK_MODEL
-      }
-      if (
-        !failedModelId.equals(DEFAULT_MODEL, ignoreCase = true) &&
-          DEFAULT_MODEL !in alreadyTriedModels
-      ) {
-        return DEFAULT_MODEL
-      }
       return null
+    }
+
+    /**
+     * Picks the best chat-capable model from a live `GET /v1beta/models` response that has not
+     * already been tried, preferring Flash models for reliability and speed.
+     */
+    internal fun selectBestDiscoveredChatModel(
+      availableModels: List<String>,
+      alreadyTriedModels: Set<String>,
+    ): String? {
+      val candidates =
+        availableModels
+          .map { it.trim() }
+          .filter { it.isNotBlank() && it !in alreadyTriedModels && isTextGenerationChatModelId(it) }
+      if (candidates.isEmpty()) return null
+      return candidates.firstOrNull { it.equals("gemini-2.5-flash", ignoreCase = true) }
+        ?: candidates.firstOrNull { it.equals("gemini-2.5-flash-lite", ignoreCase = true) }
+        ?: candidates.firstOrNull { it.startsWith("gemini-3", ignoreCase = true) && it.contains("flash", ignoreCase = true) }
+        ?: candidates.firstOrNull { it.contains("flash", ignoreCase = true) }
+        ?: candidates.firstOrNull { it.startsWith("gemini-3", ignoreCase = true) }
+        ?: candidates.firstOrNull()
     }
 
     /**
@@ -927,14 +978,23 @@ class GeminiService(
       )
 
     val generationConfig = JSONObject()
+    val isThinkingHeavyModel =
+      activeModelId.contains("gemini-3", ignoreCase = true) ||
+        activeModelId.contains("pro", ignoreCase = true)
     if (activeGirlfriendMood != null) {
       generationConfig.put("temperature", 0.92)
       generationConfig.put("topP", 0.95)
-      generationConfig.put("maxOutputTokens", 1024)
+      generationConfig.put("maxOutputTokens", if (isThinkingHeavyModel) 4096 else 1024)
     } else {
       generationConfig.put("temperature", preferences.responseStyle.temperature)
       generationConfig.put("topP", 0.95)
-      generationConfig.put("maxOutputTokens", preferences.responseStyle.maxOutputTokens)
+      val effectiveMaxOutputTokens =
+        if (isThinkingHeavyModel) {
+          preferences.responseStyle.maxOutputTokens.coerceAtLeast(4096)
+        } else {
+          preferences.responseStyle.maxOutputTokens
+        }
+      generationConfig.put("maxOutputTokens", effectiveMaxOutputTokens)
       if (includeThinkingConfig && adaptiveModelConfig.thinkingBudgetTokens != null) {
         val thinkingObj =
           JSONObject().put("thinkingBudget", adaptiveModelConfig.thinkingBudgetTokens)
@@ -1123,11 +1183,16 @@ class GeminiService(
     flow {
       var activeApiKey = apiKeyProvider()
       var triedFallbackKey = false
+      var primaryKeyFailureCode: Int? = null
+      var primaryKeyFailureBody: String = ""
+      var primaryKeyFailureModel: String = defaultModel
+      var primaryKeyFailureRetryAfter: String? = null
       var aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
       var triedAlternateAqEndpoint = false
       val requestedSafeModel = validateModelId(model)
       var activeModelId = resolveEffectiveModelIdForKey(activeApiKey, requestedSafeModel)
       val triedModels = LinkedHashSet<String>().apply { add(activeModelId) }
+      var triedLiveModelDiscovery = false
       var useWebGrounding = enableWebGrounding
       var useThinkingConfig = true
 
@@ -1225,20 +1290,36 @@ class GeminiService(
             // `generativelanguage.googleapis.com/v1beta` while Vertex Express `AQ.` keys use
             // `aiplatform.googleapis.com`. Automatically flip hosts once on auth/service rejection.
             if (isAqKey && !triedAlternateAqEndpoint && shouldRetryAqAlternateEndpoint(code)) {
+              if (!aqForceAiStudio && isVertexServiceDisabledError(code, errorBody)) {
+                markAqKeyEndpointPreference(activeApiKey, preferAiStudio = true)
+              }
               aqForceAiStudio = !aqForceAiStudio
               triedAlternateAqEndpoint = true
               continue
             }
 
-            // If the selected model (e.g. gemini-2.5-pro) is deprecated or unavailable for this key
-            // (HTTP 404), automatically fall back to the server-recommended replacement or Flash.
-            if (code == 404) {
+            // If the selected model is deprecated/unavailable (404) or hits model-specific quota
+            // exhaustion (429 such as Pro preview limit 0 on free tier), automatically switch to a
+            // working Flash/chat model on the same key before failing.
+            if (code == 404 || code == 429) {
               val fallbackModel =
                 resolveDeprecatedModelFallback(
                   failedModelId = activeModelId,
                   errorBody = errorBody,
                   alreadyTriedModels = triedModels,
+                  preferFlashFirst = true,
                 )
+                  ?: if (code == 404 && !triedLiveModelDiscovery && (!isAqKey || aqForceAiStudio)) {
+                    triedLiveModelDiscovery = true
+                    val liveModels =
+                      listAvailableModels(
+                        apiKeyOverride = activeApiKey,
+                        forceAiStudioEndpoint = aqForceAiStudio,
+                      ).getOrNull().orEmpty()
+                    selectBestDiscoveredChatModel(liveModels, triedModels)
+                  } else {
+                    null
+                  }
               if (!fallbackModel.isNullOrBlank()) {
                 activeModelId = fallbackModel
                 triedModels.add(fallbackModel)
@@ -1264,12 +1345,31 @@ class GeminiService(
             ) {
               val fallbackKey = resolveFallbackApiKey(activeApiKey)
               if (!fallbackKey.isNullOrBlank()) {
+                primaryKeyFailureCode = code
+                primaryKeyFailureBody = errorBody
+                primaryKeyFailureModel = activeModelId
+                primaryKeyFailureRetryAfter = retryAfterHeader
                 activeApiKey = fallbackKey
                 triedFallbackKey = true
                 aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
                 triedAlternateAqEndpoint = false
+                activeModelId = resolveEffectiveModelIdForKey(activeApiKey, requestedSafeModel)
+                triedModels.clear()
+                triedModels.add(activeModelId)
+                triedLiveModelDiscovery = false
                 continue
               }
+            }
+
+            // If fallback key (e.g. dead built-in platform key) also failed, report the user's
+            // primary key error rather than masking it with an unrelated API_KEY_INVALID error.
+            if (triedFallbackKey && primaryKeyFailureCode != null) {
+              handleHttpError(
+                code = primaryKeyFailureCode,
+                errorBody = primaryKeyFailureBody,
+                modelId = primaryKeyFailureModel,
+                retryAfterHeader = primaryKeyFailureRetryAfter,
+              )
             }
 
             handleHttpError(
@@ -1320,7 +1420,7 @@ class GeminiService(
                 )
               }
 
-              val extractedText = parseSsePayloadChunk(jsonPayload, modelId = model)
+              val extractedText = parseSsePayloadChunk(jsonPayload, modelId = activeModelId)
               if (extractedText.isNotEmpty()) {
                 emittedAnyText = true
                 emit(extractedText)
@@ -1335,7 +1435,7 @@ class GeminiService(
                 history = history,
                 prompt = prompt,
                 preferences = preferences,
-                model = model,
+                model = activeModelId,
                 attachments = attachments,
                 enableWebGrounding = useWebGrounding,
                 onGroundingMetadata = onGroundingMetadata,
@@ -1380,6 +1480,19 @@ class GeminiService(
           )
 
           if (!emittedAnyText && classified.isAutoRetryEligible && attempt < maxAttempts) {
+            if (mappedException is GeminiException.ServerError && mappedException.statusCode == 503) {
+              val overloadFallback =
+                resolveDeprecatedModelFallback(
+                  failedModelId = activeModelId,
+                  errorBody = "",
+                  alreadyTriedModels = triedModels,
+                  preferFlashFirst = true,
+                )
+              if (!overloadFallback.isNullOrBlank()) {
+                activeModelId = overloadFallback
+                triedModels.add(overloadFallback)
+              }
+            }
             val backoffDelay =
               retryPolicy.computeDelayMillis(
                 attemptIndex = attempt,
@@ -1610,11 +1723,16 @@ class GeminiService(
 
       var activeApiKey = apiKeyProvider()
       var triedFallbackKey = false
+      var primaryKeyFailureCode: Int? = null
+      var primaryKeyFailureBody: String = ""
+      var primaryKeyFailureModel: String = defaultModel
+      var primaryKeyFailureRetryAfter: String? = null
       var aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
       var triedAlternateAqEndpoint = false
       val requestedSafeModel = validateModelId(model)
       var activeModelId = resolveEffectiveModelIdForKey(activeApiKey, requestedSafeModel)
       val triedModels = LinkedHashSet<String>().apply { add(activeModelId) }
+      var triedLiveModelDiscovery = false
       var useWebGrounding = enableWebGrounding
       var useThinkingConfig = true
 
@@ -1687,18 +1805,33 @@ class GeminiService(
             }
 
             if (isAqKey && !triedAlternateAqEndpoint && shouldRetryAqAlternateEndpoint(code)) {
+              if (!aqForceAiStudio && isVertexServiceDisabledError(code, errorBody)) {
+                markAqKeyEndpointPreference(activeApiKey, preferAiStudio = true)
+              }
               aqForceAiStudio = !aqForceAiStudio
               triedAlternateAqEndpoint = true
               continue
             }
 
-            if (code == 404) {
+            if (code == 404 || code == 429) {
               val fallbackModel =
                 resolveDeprecatedModelFallback(
                   failedModelId = activeModelId,
                   errorBody = errorBody,
                   alreadyTriedModels = triedModels,
+                  preferFlashFirst = true,
                 )
+                  ?: if (code == 404 && !triedLiveModelDiscovery && (!isAqKey || aqForceAiStudio)) {
+                    triedLiveModelDiscovery = true
+                    val liveModels =
+                      listAvailableModels(
+                        apiKeyOverride = activeApiKey,
+                        forceAiStudioEndpoint = aqForceAiStudio,
+                      ).getOrNull().orEmpty()
+                    selectBestDiscoveredChatModel(liveModels, triedModels)
+                  } else {
+                    null
+                  }
               if (!fallbackModel.isNullOrBlank()) {
                 activeModelId = fallbackModel
                 triedModels.add(fallbackModel)
@@ -1724,12 +1857,29 @@ class GeminiService(
             ) {
               val fallbackKey = resolveFallbackApiKey(activeApiKey)
               if (!fallbackKey.isNullOrBlank()) {
+                primaryKeyFailureCode = code
+                primaryKeyFailureBody = errorBody
+                primaryKeyFailureModel = safeModel
+                primaryKeyFailureRetryAfter = retryAfterHeader
                 activeApiKey = fallbackKey
                 triedFallbackKey = true
                 aqForceAiStudio = prefersAiStudioEndpointForAqKey(activeApiKey)
                 triedAlternateAqEndpoint = false
+                activeModelId = resolveEffectiveModelIdForKey(activeApiKey, requestedSafeModel)
+                triedModels.clear()
+                triedModels.add(activeModelId)
+                triedLiveModelDiscovery = false
                 continue
               }
+            }
+
+            if (triedFallbackKey && primaryKeyFailureCode != null) {
+              handleHttpError(
+                code = primaryKeyFailureCode,
+                errorBody = primaryKeyFailureBody,
+                modelId = primaryKeyFailureModel,
+                retryAfterHeader = primaryKeyFailureRetryAfter,
+              )
             }
 
             handleHttpError(
@@ -1758,10 +1908,22 @@ class GeminiService(
           val responseText =
             parseSsePayloadChunk(
               jsonPayload = rawBody,
-              modelId = model,
+              modelId = safeModel,
               strictMalformedCheck = true,
             )
           if (responseText.isBlank()) {
+            val fallbackModel =
+              resolveDeprecatedModelFallback(
+                failedModelId = activeModelId,
+                errorBody = "",
+                alreadyTriedModels = triedModels,
+                preferFlashFirst = true,
+              )
+            if (!fallbackModel.isNullOrBlank()) {
+              activeModelId = fallbackModel
+              triedModels.add(fallbackModel)
+              continue
+            }
             throw GeminiException.EmptyResponse
           }
 
@@ -1792,6 +1954,19 @@ class GeminiService(
           )
 
           if (classified.isAutoRetryEligible && attempt < maxAttempts) {
+            if (mappedException is GeminiException.ServerError && mappedException.statusCode == 503) {
+              val overloadFallback =
+                resolveDeprecatedModelFallback(
+                  failedModelId = activeModelId,
+                  errorBody = "",
+                  alreadyTriedModels = triedModels,
+                  preferFlashFirst = true,
+                )
+              if (!overloadFallback.isNullOrBlank()) {
+                activeModelId = overloadFallback
+                triedModels.add(overloadFallback)
+              }
+            }
             val backoffDelay =
               retryPolicy.computeDelayMillis(
                 attemptIndex = attempt,
@@ -1913,14 +2088,17 @@ class GeminiService(
         val requestedSafeModel = validateModelId(model)
         var activeModelId = resolveEffectiveModelIdForKey(candidateKey, requestedSafeModel)
         val triedModels = LinkedHashSet<String>().apply { add(activeModelId) }
+        var triedLiveModelDiscovery = false
         var disableThinkingFallback = false
         val isAqKey = isVertexExpressApiKey(candidateKey)
         var aqForceAiStudio = prefersAiStudioEndpointForAqKey(candidateKey)
         var triedAlternateAqEndpoint = false
 
         while (true) {
-          val isProModel = activeModelId.contains("pro", ignoreCase = true)
-          val includeThinkingDisable = !isProModel && !disableThinkingFallback
+          val isThinkingModel =
+            activeModelId.contains("pro", ignoreCase = true) ||
+              activeModelId.contains("gemini-3", ignoreCase = true)
+          val includeThinkingDisable = !isThinkingModel && !disableThinkingFallback
           val url =
             resolveEndpointUrl(
               apiKey = candidateKey,
@@ -1935,7 +2113,7 @@ class GeminiService(
           val contentsArray = JSONArray().put(contentObj)
           val genConfig =
             JSONObject()
-              .put("maxOutputTokens", if (isProModel) 256 else 64)
+              .put("maxOutputTokens", if (includeThinkingDisable) 64 else 2048)
               .put("temperature", 0.0)
           if (includeThinkingDisable) {
             genConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
@@ -1973,25 +2151,46 @@ class GeminiService(
               }
 
               if (isAqKey && !triedAlternateAqEndpoint && shouldRetryAqAlternateEndpoint(code)) {
+                if (!aqForceAiStudio && isVertexServiceDisabledError(code, errorBody)) {
+                  markAqKeyEndpointPreference(candidateKey, preferAiStudio = true)
+                }
                 aqForceAiStudio = !aqForceAiStudio
                 triedAlternateAqEndpoint = true
                 continue
               }
 
-              // Automatically migrate deprecated/unavailable models (such as gemini-2.5-pro for
-              // newer accounts) to Google's suggested replacement or gemini-2.5-flash so valid
-              // keys connect cleanly without forcing manual troubleshooting.
-              if (
+              // Automatically migrate deprecated/unavailable models (404), quota-limited Pro /
+              // preview models (429), or temporarily overloaded models (503 high demand) to a
+              // working free-tier-capable Flash model so valid keys always connect smoothly.
+              val shouldAutoFallback404 =
                 code == 404 &&
                   (isDeprecatedOrUnavailableModelMessage(errorBody) ||
-                    !activeModelId.equals(DEFAULT_MODEL, ignoreCase = true))
-              ) {
+                    !activeModelId.equals(DEFAULT_MODEL, ignoreCase = true) ||
+                    triedModels.size > 1)
+              val shouldAutoFallback429 =
+                code == 429 &&
+                  (isThinkingModel || triedModels.size > 1)
+              val shouldAutoFallback503 = code == 503
+
+              if (shouldAutoFallback404 || shouldAutoFallback429 || shouldAutoFallback503) {
                 val fallbackModel =
                   resolveDeprecatedModelFallback(
                     failedModelId = activeModelId,
                     errorBody = errorBody,
                     alreadyTriedModels = triedModels,
+                    preferFlashFirst = true,
                   )
+                    ?: if (code == 404 && !triedLiveModelDiscovery && (!isAqKey || aqForceAiStudio)) {
+                      triedLiveModelDiscovery = true
+                      val liveModels =
+                        listAvailableModels(
+                          apiKeyOverride = candidateKey,
+                          forceAiStudioEndpoint = aqForceAiStudio,
+                        ).getOrNull().orEmpty()
+                      selectBestDiscoveredChatModel(liveModels, triedModels)
+                    } else {
+                      null
+                    }
                 if (!fallbackModel.isNullOrBlank()) {
                   activeModelId = fallbackModel
                   triedModels.add(fallbackModel)
@@ -2051,16 +2250,30 @@ class GeminiService(
             if (isAqKey) {
               markAqKeyEndpointPreference(candidateKey, preferAiStudio = aqForceAiStudio)
             }
-            if (activeModelId != requestedSafeModel) {
-              rememberDeprecatedModelFallback(candidateKey, requestedSafeModel, activeModelId)
-            }
-            onResolvedModelId?.invoke(activeModelId)
 
             val rawBody = response.body?.string() ?: throw GeminiException.EmptyResponse
             val responseText = parseSsePayloadChunk(rawBody, modelId = activeModelId).trim()
             if (responseText.isBlank()) {
+              val fallbackModel =
+                resolveDeprecatedModelFallback(
+                  failedModelId = activeModelId,
+                  errorBody = "",
+                  alreadyTriedModels = triedModels,
+                  preferFlashFirst = true,
+                )
+              if (!fallbackModel.isNullOrBlank()) {
+                activeModelId = fallbackModel
+                triedModels.add(fallbackModel)
+                disableThinkingFallback = false
+                continue
+              }
               throw GeminiException.EmptyResponse
             }
+
+            if (activeModelId != requestedSafeModel) {
+              rememberDeprecatedModelFallback(candidateKey, requestedSafeModel, activeModelId)
+            }
+            onResolvedModelId?.invoke(activeModelId)
             return@withContext Result.success(responseText)
           }
         }

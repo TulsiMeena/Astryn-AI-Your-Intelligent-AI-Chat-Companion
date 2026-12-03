@@ -1556,9 +1556,15 @@ class GeminiLiveVoiceSession(
 
     ensurePlaybackThreadStarted()
 
+    val wsUrl =
+      if (GeminiService.isVertexExpressApiKey(apiKey)) {
+        LIVE_WS_ENDPOINT
+      } else {
+        "$LIVE_WS_ENDPOINT?key=$apiKey"
+      }
     val request =
       Request.Builder()
-        .url("$LIVE_WS_ENDPOINT?key=$apiKey")
+        .url(wsUrl)
         .addHeader("x-goog-api-key", apiKey)
         .build()
 
