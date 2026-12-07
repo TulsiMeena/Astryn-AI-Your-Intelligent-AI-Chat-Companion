@@ -1,12 +1,21 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import com.example.ui.widget.AstrynGlassWidgetProvider
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,15 +26,27 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Contrast
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.MotionPhotosOff
+import androidx.compose.material3.Icon
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -99,9 +120,14 @@ class MainActivity : ComponentActivity() {
     val apiKeyManager = UserApiKeyManager.getInstance(applicationContext)
     NetworkConnectivityMonitor.getInstance(applicationContext)
     com.example.ui.audio.AstrynSoundEngine.preload(applicationContext)
+    com.example.service.JarvisBackgroundVoiceManager.warmUpTts(applicationContext)
+    if (savedInstanceState == null) {
+      com.example.service.JarvisBackgroundVoiceManager.resetForFreshAppLaunch()
+    }
 
     setContent {
       val userPreferences by preferencesRepository.preferencesFlow.collectAsState()
+      val jarvisVoiceState by com.example.service.JarvisBackgroundVoiceManager.stateFlow.collectAsState()
       val isUserAuthenticated =
         userPreferences.isLoggedIn && userPreferences.userUid.isNotBlank()
 
@@ -124,6 +150,96 @@ class MainActivity : ComponentActivity() {
       val createUserScopedConversationId: () -> String = {
         val uidPrefix = userPreferences.userUid.trim().ifBlank { "user" }
         "${uidPrefix}_${UUID.randomUUID()}"
+      }
+
+      // Runtime permissions launcher for Mic (24/7 Hands-Free JARVIS) & Android 13+ Welcome Notification
+      val launchPermissionsLauncher =
+        rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.RequestMultiplePermissions()
+        ) { grants ->
+          val micGranted =
+            grants[Manifest.permission.RECORD_AUDIO] == true ||
+              ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.RECORD_AUDIO,
+              ) == PackageManager.PERMISSION_GRANTED
+          if (micGranted) {
+            com.example.service.JarvisBackgroundVoiceManager.onMicrophonePermissionGranted(
+              applicationContext
+            )
+          }
+          val notifGranted =
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+              grants[Manifest.permission.POST_NOTIFICATIONS] == true ||
+                com.example.service.AstrynWelcomeNotificationManager.hasNotificationPermission(
+                  applicationContext
+                )
+            } else {
+              true
+            }
+          if (notifGranted) {
+            com.example.service.AstrynWelcomeNotificationManager
+              .showOneTimeWelcomeNotificationIfNeeded(
+                context = applicationContext,
+                userDisplayName = userPreferences.userName,
+              )
+          }
+        }
+
+      // 1. One-time Advance Welcome Notification + seamless runtime permission request on app open
+      LaunchedEffect(Unit) {
+        if (
+          com.example.service.AstrynWelcomeNotificationManager.hasNotificationPermission(
+            applicationContext
+          )
+        ) {
+          com.example.service.AstrynWelcomeNotificationManager
+            .showOneTimeWelcomeNotificationIfNeeded(
+              context = applicationContext,
+              userDisplayName = userPreferences.userName,
+            )
+        }
+
+        val missingPermissions = mutableListOf<String>()
+        if (
+          Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !com.example.service.AstrynWelcomeNotificationManager.hasNotificationPermission(
+              applicationContext
+            )
+        ) {
+          missingPermissions.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (
+          ContextCompat.checkSelfPermission(
+            applicationContext,
+            Manifest.permission.RECORD_AUDIO,
+          ) != PackageManager.PERMISSION_GRANTED
+        ) {
+          missingPermissions.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (missingPermissions.isNotEmpty()) {
+          kotlinx.coroutines.delay(950L)
+          runCatching { launchPermissionsLauncher.launch(missingPermissions.toTypedArray()) }
+        }
+      }
+
+      // 2. Automatic <2s JARVIS Voice-to-Voice Welcome on App Open (stays active everywhere until stopped on Main Screen)
+      LaunchedEffect(isUserAuthenticated) {
+        kotlinx.coroutines.delay(550L)
+        val activeConvId =
+          if (isUserAuthenticated) {
+            com.example.service.JarvisBackgroundVoiceManager.stateFlow.value.activeConversationId
+              ?.takeIf { it.isNotBlank() }
+              ?: createUserScopedConversationId()
+          } else {
+            null
+          }
+        com.example.service.JarvisBackgroundVoiceManager.triggerAppLaunchAutoWelcome(
+          context = applicationContext,
+          userDisplayName = userPreferences.userName,
+          conversationId = activeConvId,
+          isAuthenticated = isUserAuthenticated,
+        )
       }
 
       // Bind ChatHistoryRepository, UserApiKeyManager, and Intelligence Engine strictly to the
@@ -167,6 +283,7 @@ class MainActivity : ComponentActivity() {
         )
 
         if (!isUserAuthenticated) {
+          com.example.service.JarvisBackgroundVoiceManager.stopSession(applicationContext)
           lastAuthenticatedUid = ""
           currentScreen = AppScreen.Auth(initialIsSignUp = false)
         } else if (lastAuthenticatedUid != effectiveUid) {
@@ -182,10 +299,17 @@ class MainActivity : ComponentActivity() {
         if (action != null && isUserAuthenticated) {
           pendingWidgetAction = null
           when (action) {
+            com.example.service.ZoyaForegroundService.ACTION_OPEN_ACTIVE_VOICE -> {
+              currentScreen = AppScreen.Home
+            }
             AstrynGlassWidgetProvider.ACTION_OPEN_LIVE_VOICE -> {
+              val targetConvId =
+                com.example.service.JarvisBackgroundVoiceManager.stateFlow.value.activeConversationId
+                  ?.takeIf { it.isNotBlank() }
+                  ?: createUserScopedConversationId()
               currentScreen =
                 AppScreen.Chat(
-                  conversationId = createUserScopedConversationId(),
+                  conversationId = targetConvId,
                   startLiveVoice = true,
                 )
             }
@@ -386,6 +510,17 @@ class MainActivity : ComponentActivity() {
                           if (userPreferences.isLoggedIn) AppScreen.Profile
                           else AppScreen.Auth(initialIsSignUp = false)
                       },
+                      onOpenLiveVoice = {
+                        val targetConvId =
+                          com.example.service.JarvisBackgroundVoiceManager.stateFlow.value.activeConversationId
+                            ?.takeIf { it.isNotBlank() }
+                            ?: createUserScopedConversationId()
+                        currentScreen =
+                          AppScreen.Chat(
+                            conversationId = targetConvId,
+                            startLiveVoice = true,
+                          )
+                      },
                     )
                   }
 
@@ -494,6 +629,114 @@ class MainActivity : ComponentActivity() {
                         onBackOrSkip = { currentScreen = AppScreen.Home },
                       )
                     }
+                  }
+                }
+              }
+
+              // Global Persistent Active JARVIS Floating Voice Dock on sub-screens (Explore, Settings, Profile, API Config)
+              val showGlobalJarvisDock =
+                jarvisVoiceState.isActive &&
+                  currentScreen !is AppScreen.Home &&
+                  currentScreen !is AppScreen.Chat
+              if (showGlobalJarvisDock) {
+                Row(
+                  modifier =
+                    Modifier.align(Alignment.BottomCenter)
+                      .fillMaxWidth()
+                      .navigationBarsPadding()
+                      .padding(horizontal = 14.dp, vertical = 10.dp)
+                      .clip(RoundedCornerShape(18.dp))
+                      .background(
+                        Brush.horizontalGradient(
+                          colors =
+                            listOf(
+                              Color(0xE60C4A6E),
+                              Color(0xE61E1B4B),
+                            )
+                        )
+                      )
+                      .border(1.dp, Color(0xFF38BDF8), RoundedCornerShape(18.dp))
+                      .clickable(role = Role.Button) {
+                        val targetConvId =
+                          jarvisVoiceState.activeConversationId?.takeIf { it.isNotBlank() }
+                            ?: createUserScopedConversationId()
+                        currentScreen =
+                          AppScreen.Chat(
+                            conversationId = targetConvId,
+                            startLiveVoice = true,
+                          )
+                      }
+                      .padding(horizontal = 12.dp, vertical = 10.dp)
+                      .testTag("global_jarvis_voice_dock"),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  Icon(
+                    imageVector =
+                      if (jarvisVoiceState.isMuted) Icons.Outlined.MicOff
+                      else Icons.Outlined.GraphicEq,
+                    contentDescription = "JARVIS Active Everywhere",
+                    tint = Color(0xFF00F2FE),
+                    modifier = Modifier.size(20.dp),
+                  )
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "JARVIS Active • ${jarvisVoiceState.statusBadgeText} • ${jarvisVoiceState.formattedDuration}",
+                      style = MaterialTheme.typography.labelMedium,
+                      fontWeight = FontWeight.Bold,
+                      color = Color.White,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                      text =
+                        jarvisVoiceState.lastAssistantText.takeIf { it.isNotBlank() }
+                          ?: "Har jagah aapke saath active — Main Screen se band karein",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = Color(0xFFBAE6FD),
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  Box(
+                    modifier =
+                      Modifier.clip(RoundedCornerShape(50))
+                        .background(Color(0x3300F2FE))
+                        .clickable(role = Role.Button) {
+                          com.example.service.JarvisBackgroundVoiceManager.toggleMute(
+                            applicationContext
+                          )
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("global_jarvis_mute_button"),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    Icon(
+                      imageVector =
+                        if (jarvisVoiceState.isMuted) Icons.Outlined.MicOff
+                        else Icons.Outlined.Mic,
+                      contentDescription = if (jarvisVoiceState.isMuted) "Unmute JARVIS" else "Mute JARVIS",
+                      tint = Color.White,
+                      modifier = Modifier.size(16.dp),
+                    )
+                  }
+                  Box(
+                    modifier =
+                      Modifier.clip(RoundedCornerShape(50))
+                        .background(Color(0xFF0284C7))
+                        .clickable(role = Role.Button) {
+                          currentScreen = AppScreen.Home
+                        }
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("global_jarvis_home_button"),
+                    contentAlignment = Alignment.Center,
+                  ) {
+                    Text(
+                      text = "Main",
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.Bold,
+                      color = Color.White,
+                    )
                   }
                 }
               }

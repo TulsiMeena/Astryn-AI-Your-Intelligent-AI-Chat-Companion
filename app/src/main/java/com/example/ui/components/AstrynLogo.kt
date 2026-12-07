@@ -334,7 +334,7 @@ fun AstrynBrandShowcase(
       }
       Spacer(modifier = Modifier.height(2.dp))
       Text(
-        text = "Astryn AI • Intelligent Assistant",
+        text = "Astryn AI • Founded by Amit Meena",
         style = MaterialTheme.typography.labelSmall,
         color = glass.accentPrimary,
         fontWeight = FontWeight.Medium,

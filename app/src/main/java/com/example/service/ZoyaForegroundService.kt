@@ -26,13 +26,16 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Foreground Service managing the Astryn AI — Zoya / Aanya Real-Time Bidirectional Live Voice
- * session across app backgrounding, screen locking, and notification controls.
+ * Foreground Service keeping the Astryn AI — JARVIS / Aanya Real-Time Bidirectional Live Voice
+ * session alive across app minimization, task removal, screen locking, and notification controls.
  *
- * Complies with Android 10–15 (`API 29..36`) `FOREGROUND_SERVICE_TYPE_MICROPHONE` requirements:
- * - Verifies `RECORD_AUDIO` permission before promoting with `FOREGROUND_SERVICE_TYPE_MICROPHONE`
- * - Prevents duplicate foreground service instances or orphaned wake locks
- * - Provides notification actions for Mute/Unmute and End Call
+ * Complies with Android 10–16 (`API 29..36`) `FOREGROUND_SERVICE_TYPE_MICROPHONE` and
+ * `FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK` requirements:
+ * - Verifies `RECORD_AUDIO` permission before promoting with `microphone|mediaPlayback`
+ * - Uses `START_STICKY` + `stopWithTask="false"` while [JarvisBackgroundVoiceManager] is active
+ * - Renews a `PARTIAL_WAKE_LOCK` cleanly so hands-free voice continues when screen is off
+ * - Routes notification Mute/Unmute and Stop Jarvis actions directly to [JarvisBackgroundVoiceManager]
+ *   so controls work reliably even when the Activity UI is closed
  */
 class ZoyaForegroundService : Service() {
 
@@ -42,7 +45,7 @@ class ZoyaForegroundService : Service() {
 
   private val binder = LocalBinder()
   private var wakeLock: PowerManager.WakeLock? = null
-  private var currentMoodName: String = LiveGirlfriendMood.NATKHAT.name
+  private var currentMoodName: String = LiveGirlfriendMood.NATKHAT.badge
   private var currentInteractionState: String = LiveVoiceInteractionState.LISTENING.badgeText
   private var isMuted: Boolean = false
 
@@ -53,6 +56,7 @@ class ZoyaForegroundService : Service() {
     const val ACTION_START_OR_UPDATE = "com.example.service.action.START_OR_UPDATE_ZOYA_VOICE"
     const val ACTION_TOGGLE_MUTE = "com.example.service.action.TOGGLE_MUTE_ZOYA_VOICE"
     const val ACTION_STOP_SERVICE = "com.example.service.action.STOP_ZOYA_VOICE"
+    const val ACTION_OPEN_ACTIVE_VOICE = "com.example.service.action.OPEN_ACTIVE_VOICE"
 
     const val EXTRA_MOOD_NAME = "extra_mood_name"
     const val EXTRA_STATUS_TEXT = "extra_status_text"
@@ -95,7 +99,6 @@ class ZoyaForegroundService : Service() {
           context.startService(intent)
         }
       } catch (_: Exception) {
-        // Fallback if app is in background restricted state
         try {
           context.startService(intent)
         } catch (_: Exception) {}
@@ -125,26 +128,34 @@ class ZoyaForegroundService : Service() {
     when (intent?.action) {
       ACTION_STOP_SERVICE -> {
         onNotificationEndCall?.invoke()
+        JarvisBackgroundVoiceManager.stopSession(applicationContext)
         stopSelfCleanly()
         return START_NOT_STICKY
       }
 
       ACTION_TOGGLE_MUTE -> {
-        onNotificationToggleMute?.invoke()
-        isMuted = !isMuted
+        if (onNotificationToggleMute != null) {
+          onNotificationToggleMute?.invoke()
+          isMuted = !isMuted
+        } else {
+          isMuted = JarvisBackgroundVoiceManager.toggleMute(applicationContext)
+        }
         val notification = buildNotification(currentMoodName, currentInteractionState, isMuted)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.notify(NOTIFICATION_ID, notification)
-        return START_NOT_STICKY
+        return START_STICKY
       }
 
       else -> {
         currentMoodName =
-          intent?.getStringExtra(EXTRA_MOOD_NAME) ?: LiveGirlfriendMood.NATKHAT.badge
+          intent?.getStringExtra(EXTRA_MOOD_NAME)
+            ?: JarvisBackgroundVoiceManager.stateFlow.value.selectedMood.badge
         currentInteractionState =
           intent?.getStringExtra(EXTRA_STATUS_TEXT)
-            ?: LiveVoiceInteractionState.LISTENING.badgeText
-        isMuted = intent?.getBooleanExtra(EXTRA_IS_MUTED, false) ?: false
+            ?: JarvisBackgroundVoiceManager.stateFlow.value.statusBadgeText
+        isMuted =
+          intent?.getBooleanExtra(EXTRA_IS_MUTED, JarvisBackgroundVoiceManager.stateFlow.value.isMuted)
+            ?: JarvisBackgroundVoiceManager.stateFlow.value.isMuted
 
         val hasAudioPerm =
           ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
@@ -158,33 +169,62 @@ class ZoyaForegroundService : Service() {
         try {
           val fgsType =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-              ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+              ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
             } else {
               0
             }
-          ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+          try {
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+          } catch (_: Exception) {
+            val fallbackType =
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+              } else {
+                0
+              }
+            ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fallbackType)
+          }
           _isRunningFlow.value = true
-          acquireWakeLockIfNeeded()
+          acquireOrRenewWakeLock()
         } catch (_: Exception) {
           stopSelfCleanly()
           return START_NOT_STICKY
         }
       }
     }
-    return START_NOT_STICKY
+    return if (JarvisBackgroundVoiceManager.stateFlow.value.isActive) START_STICKY else START_NOT_STICKY
   }
 
-  private fun acquireWakeLockIfNeeded() {
-    if (wakeLock?.isHeld == true) return
+  /**
+   * When the user closes / swipes away the app from Recents, keep the Foreground Service and
+   * [JarvisBackgroundVoiceManager] running in the background until explicitly stopped from
+   * the Main Screen or notification.
+   */
+  override fun onTaskRemoved(rootIntent: Intent?) {
+    if (!JarvisBackgroundVoiceManager.stateFlow.value.isActive) {
+      stopSelfCleanly()
+    } else {
+      acquireOrRenewWakeLock()
+    }
+    super.onTaskRemoved(rootIntent)
+  }
+
+  private fun acquireOrRenewWakeLock() {
     try {
       val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+      val existing = wakeLock
+      if (existing != null) {
+        existing.acquire(60 * 60 * 1000L) // Refresh rolling 60-minute wake window
+        return
+      }
       wakeLock =
         pm.newWakeLock(
           PowerManager.PARTIAL_WAKE_LOCK,
-          "AstrynAI:ZoyaLiveVoiceWakeLock",
+          "AstrynAI:JarvisLiveVoiceWakeLock",
         ).apply {
           setReferenceCounted(false)
-          acquire(30 * 60 * 1000L) // Max 30 minutes safety timeout
+          acquire(60 * 60 * 1000L)
         }
     } catch (_: Exception) {}
   }
@@ -224,10 +264,10 @@ class ZoyaForegroundService : Service() {
         val channel =
           NotificationChannel(
             CHANNEL_ID,
-            "Astryn AI Live Voice Call",
+            "Astryn AI JARVIS Live Voice",
             NotificationManager.IMPORTANCE_LOW,
           ).apply {
-            description = "Active bidirectional live voice session with Aanya"
+            description = "Active background hands-free voice session with Astryn JARVIS"
             setShowBadge(false)
           }
         nm.createNotificationChannel(channel)
@@ -242,6 +282,7 @@ class ZoyaForegroundService : Service() {
   ): Notification {
     val openAppIntent =
       Intent(this, MainActivity::class.java).apply {
+        action = ACTION_OPEN_ACTIVE_VOICE
         flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
       }
     val openPendingIntent =
@@ -277,11 +318,12 @@ class ZoyaForegroundService : Service() {
       )
 
     val subtitle =
-      if (muted) "Mic Muted • $moodBadge" else "$statusText • $moodBadge"
+      if (muted) "Mic Muted • Tap to open Main Screen"
+      else "$statusText in background • $moodBadge"
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.mipmap.ic_launcher)
-      .setContentTitle("Aanya • Astryn Live Voice")
+      .setContentTitle("Astryn JARVIS • Live Voice Active")
       .setContentText(subtitle)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
@@ -295,7 +337,7 @@ class ZoyaForegroundService : Service() {
       )
       .addAction(
         0,
-        "End Call",
+        "Stop Jarvis",
         stopPendingIntent,
       )
       .build()

@@ -248,6 +248,7 @@ class GeminiLiveVoiceSession(
   private val onMoodChangedByTool: (LiveGirlfriendMood) -> Unit = {},
   private val onError: (String) -> Unit = {},
   private val onFallbackToDeviceVoiceRequested: () -> Unit = {},
+  private val onSetupReady: () -> Unit = {},
 ) {
   private val sessionLock = Any()
   private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -394,8 +395,17 @@ class GeminiLiveVoiceSession(
           ""
         }
 
+      val fullSystemText =
+        buildString {
+          append(mood.systemDirective)
+          append("\n\n")
+          append(AstrynAppKnowledge.VOICE_KNOWLEDGE_DIRECTIVE.trimIndent())
+          if (whisperDirective.isNotEmpty()) {
+            append(whisperDirective)
+          }
+        }
       val sysParts =
-        JSONArray().put(JSONObject().put("text", mood.systemDirective + whisperDirective))
+        JSONArray().put(JSONObject().put("text", fullSystemText))
       val systemInstruction = JSONObject().put("parts", sysParts)
 
       val setupObj =
@@ -780,6 +790,13 @@ class GeminiLiveVoiceSession(
           LiveGirlfriendMood.MASTI -> "Oye hero,"
         }
 
+      // 0. Check for Astryn AI App & Founder (Amit Meena) Questions
+      AstrynAppKnowledge.buildOfflineAppOrFounderReplyOrNull(
+        userPrompt = clean,
+        isVoiceMode = true,
+        mood = mood,
+      )?.let { return it }
+
       // 1. Check for Math / Calculations first
       val mathEval = evaluateSimpleMathOrNull(clean)
       if (mathEval != null) {
@@ -837,7 +854,7 @@ class GeminiLiveVoiceSession(
           "$moodPrefix tumhare liye ek pyari si line: Manzil unhi ko milti hai jinke sapno mein jaan hoti hai, pankh se kuch nahi hota mere dost, hauslon se udaan hoti hai!"
 
         words.contains("kaun") || lower.contains("who are you") || words.contains("naam") || words.contains("name") || words.contains("कौन") || words.contains("नाम") ->
-          "$moodPrefix main Zoya aur Aanya hoon, tumhari sabse kareebi AI voice partner aur smart JARVIS assistant! Mujhse dil khol ke kuch bhi poocho."
+          "$moodPrefix main Aanya aur JARVIS hoon, Astryn AI app ki smart voice assistant jise Founder Amit Meena ne banaya hai! Mujhse dil khol ke kuch bhi poocho."
 
         words.contains("sad") || words.contains("udaas") || words.contains("tension") || words.contains("lonely") || words.contains("परेशान") ->
           "Arey yaar, bilkul udaas mat ho, main hoon na tumhare saath! Lambi saans lo aur mujhe aaram se batao kya baat hai, hum milkar sab theek kar lenge."
@@ -1085,6 +1102,12 @@ class GeminiLiveVoiceSession(
           appendLine("- **Correct Answer:** **B** — Background execution and smart caching keep the UI at 60/120 FPS.")
         }.trimEnd()
       }
+
+      // 0G. Check for Astryn AI App & Founder (Amit Meena) Questions
+      AstrynAppKnowledge.buildOfflineAppOrFounderReplyOrNull(
+        userPrompt = clean,
+        isVoiceMode = false,
+      )?.let { return it }
 
       // 1. Phase-2 Astryn Intelligence Engine: Intent, Context, Math Verification & Specialized Domains
       val intentAnalysis =
@@ -1423,7 +1446,7 @@ class GeminiLiveVoiceSession(
           lower.contains("तुम्हारा नाम") ||
           lower.contains("आपका नाम")
       ) {
-        return "Mera naam **Astryn** hai, bro! Main **ATSYN AI** (Astryn AI) ka assistant hoon. Batao, aaj main tumhari kya madad kar sakta hoon?"
+        return "Mera naam **Astryn** hai, bro! Main **ATSYN AI** (Astryn AI) ka assistant hoon, jise Founder **Amit Meena** ne banaya hai. Batao, aaj main tumhari kya madad kar sakta hoon?"
       }
 
       // 11. Distinguish Casual Conversational Statements from Real Questions
@@ -1786,6 +1809,9 @@ class GeminiLiveVoiceSession(
           pendingTextTurnBeforeSetup = null
           sendClientTextTurn(pendingText)
         }
+        try {
+          onSetupReady()
+        } catch (_: Exception) {}
         return
       }
 

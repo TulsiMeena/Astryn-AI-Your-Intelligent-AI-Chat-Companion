@@ -27,10 +27,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.FormatListBulleted
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CallEnd
 import androidx.compose.material.icons.outlined.EditNote
 import androidx.compose.material.icons.outlined.Explore
+import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Lightbulb
 import androidx.compose.material.icons.outlined.Menu
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.MicOff
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Psychology
 import androidx.compose.material.icons.outlined.Settings
@@ -59,8 +63,10 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.service.JarvisBackgroundVoiceManager
 import com.example.ui.audio.AstrynSoundEffect
 import com.example.ui.audio.AstrynSoundEngine
 import com.example.ui.components.AiOrb
@@ -110,10 +116,12 @@ fun HomeScreen(
   onOpenSettings: () -> Unit,
   modifier: Modifier = Modifier,
   onOpenAuth: () -> Unit = {},
+  onOpenLiveVoice: () -> Unit = { onStartNewChat(null) },
 ) {
   val context = LocalContext.current
   val glass = AppThemeTokens.glass
   val preferences by UserPreferencesRepository.getInstance().preferencesFlow.collectAsState()
+  val jarvisVoiceState by JarvisBackgroundVoiceManager.stateFlow.collectAsState()
   var quickPromptText by rememberSaveable { mutableStateOf("") }
 
   val suggestions =
@@ -297,12 +305,22 @@ fun HomeScreen(
             verticalArrangement = Arrangement.spacedBy(AppSpacing.md),
           ) {
             // Interactive 3D AI Orb
+            val homeOrbState =
+              when {
+                !jarvisVoiceState.isActive -> AiOrbState.IDLE
+                jarvisVoiceState.isEffectiveProcessing -> AiOrbState.THINKING
+                else -> AiOrbState.LISTENING
+              }
             AiOrb(
               size = 200.dp,
-              state = AiOrbState.IDLE,
+              state = homeOrbState,
               onClick = {
                 AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
-                onStartNewChat(null)
+                if (jarvisVoiceState.isActive) {
+                  onOpenLiveVoice()
+                } else {
+                  onStartNewChat(null)
+                }
               },
               modifier = Modifier.testTag("home_ai_orb"),
             )
@@ -312,7 +330,11 @@ fun HomeScreen(
               modifier =
                 Modifier.clip(AppRadius.shapePill)
                   .background(glass.surfaceStandard, AppRadius.shapePill)
-                  .border(AppBorder.hairline, glass.borderAccent, AppRadius.shapePill)
+                  .border(
+                    AppBorder.hairline,
+                    if (jarvisVoiceState.isActive) glass.accentCyan else glass.borderAccent,
+                    AppRadius.shapePill,
+                  )
                   .padding(horizontal = AppSpacing.md, vertical = AppSpacing.xs),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(AppSpacing.xs),
@@ -321,12 +343,17 @@ fun HomeScreen(
                 modifier =
                   Modifier.size(8.dp)
                     .clip(AppRadius.shapePill)
-                    .background(glass.statusSuccess)
+                    .background(if (jarvisVoiceState.isActive) glass.accentCyan else glass.statusSuccess)
               )
               Text(
-                text = stringResource(R.string.home_status_ready),
+                text =
+                  if (jarvisVoiceState.isActive) {
+                    "JARVIS VOICE LIVE • ${jarvisVoiceState.statusBadgeText.uppercase()} • ${jarvisVoiceState.formattedDuration}"
+                  } else {
+                    stringResource(R.string.home_status_ready)
+                  },
                 style = MaterialTheme.typography.labelSmall,
-                color = glass.textSecondary,
+                color = if (jarvisVoiceState.isActive) glass.accentCyan else glass.textSecondary,
                 fontWeight = FontWeight.Medium,
               )
             }
@@ -351,6 +378,168 @@ fun HomeScreen(
                 Modifier.padding(horizontal = AppSpacing.lg)
                   .testTag("home_welcome_subtitle"),
             )
+          }
+
+          // -----------------------------------------------------------------
+          // 2B. JARVIS Background Voice-to-Voice Control Card (Main Screen Start / Stop)
+          // -----------------------------------------------------------------
+          if (jarvisVoiceState.isActive) {
+            GlassSurface(
+              elevated = true,
+              shape = AppRadius.shapeXl,
+              contentPadding = androidx.compose.foundation.layout.PaddingValues(AppSpacing.md),
+              modifier =
+                Modifier.fillMaxWidth()
+                  .border(
+                    width = AppBorder.focused,
+                    color = glass.accentCyan.copy(alpha = 0.75f),
+                    shape = AppRadius.shapeXl,
+                  )
+                  .testTag("home_live_voice_active_card"),
+            ) {
+              Column(verticalArrangement = Arrangement.spacedBy(AppSpacing.sm)) {
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                  Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                    modifier = Modifier.weight(1f),
+                  ) {
+                    Box(
+                      modifier =
+                        Modifier.size(40.dp)
+                          .clip(AppRadius.shapePill)
+                          .background(glass.accentCyan.copy(alpha = 0.18f))
+                          .border(AppBorder.hairline, glass.accentCyan, AppRadius.shapePill),
+                      contentAlignment = Alignment.Center,
+                    ) {
+                      Icon(
+                        imageVector =
+                          if (jarvisVoiceState.isMuted) Icons.Outlined.MicOff
+                          else Icons.Outlined.GraphicEq,
+                        contentDescription = "JARVIS Voice Active",
+                        tint = glass.accentCyan,
+                        modifier = Modifier.size(20.dp),
+                      )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                      Text(
+                        text = "JARVIS Active Everywhere • ${jarvisVoiceState.statusBadgeText}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = glass.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                      Text(
+                        text =
+                          jarvisVoiceState.lastAssistantText.takeIf { it.isNotBlank() }
+                            ?: "App band ho ya screen off, har jagah sun aur bol rahi hai — yahin se band karein",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = glass.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                      )
+                    }
+                  }
+                }
+
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(AppSpacing.sm),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  GlassButton(
+                    text = "Open Voice",
+                    leadingIcon = Icons.Outlined.GraphicEq,
+                    variant = GlassButtonVariant.SECONDARY,
+                    onClick = {
+                      AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
+                      onOpenLiveVoice()
+                    },
+                    modifier = Modifier.weight(1f).testTag("home_open_live_voice_button"),
+                  )
+
+                  GlassIconButton(
+                    icon =
+                      if (jarvisVoiceState.isMuted) Icons.Outlined.MicOff
+                      else Icons.Outlined.Mic,
+                    contentDescription =
+                      if (jarvisVoiceState.isMuted) "Unmute JARVIS voice" else "Mute JARVIS voice",
+                    isActive = !jarvisVoiceState.isMuted,
+                    onClick = {
+                      AstrynSoundEngine.play(context, AstrynSoundEffect.TAP, bypassVoiceBusyGuard = true)
+                      JarvisBackgroundVoiceManager.toggleMute(context)
+                    },
+                    modifier = Modifier.testTag("home_mute_live_voice_button"),
+                  )
+
+                  GlassButton(
+                    text = "Stop Jarvis",
+                    leadingIcon = Icons.Outlined.CallEnd,
+                    variant = GlassButtonVariant.DESTRUCTIVE,
+                    onClick = {
+                      JarvisBackgroundVoiceManager.stopSessionWithFarewell(context)
+                    },
+                    modifier = Modifier.weight(1f).testTag("home_stop_live_voice_button"),
+                  )
+                }
+              }
+            }
+          } else {
+            GlassCard(
+              elevated = false,
+              shape = AppRadius.shapeLg,
+              onClick = {
+                AstrynSoundEngine.play(context, AstrynSoundEffect.VOICE_START, bypassVoiceBusyGuard = true)
+                onOpenLiveVoice()
+              },
+              modifier = Modifier.fillMaxWidth().testTag("home_start_live_voice_button"),
+            ) {
+              Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(AppSpacing.md),
+              ) {
+                Box(
+                  modifier =
+                    Modifier.size(42.dp)
+                      .clip(AppRadius.shapePill)
+                      .background(glass.accentCyan.copy(alpha = 0.16f))
+                      .border(AppBorder.hairline, glass.accentCyan, AppRadius.shapePill),
+                  contentAlignment = Alignment.Center,
+                ) {
+                  Icon(
+                    imageVector = Icons.Outlined.GraphicEq,
+                    contentDescription = "Start JARVIS Voice-to-Voice",
+                    tint = glass.accentCyan,
+                    modifier = Modifier.size(22.dp),
+                  )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "JARVIS Voice-to-Voice Call",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = glass.textPrimary,
+                  )
+                  Text(
+                    text = "Hands-free Hindi/English AI — background mein bhi chalta rahega",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = glass.textSecondary,
+                  )
+                }
+                Icon(
+                  imageVector = Icons.Outlined.Mic,
+                  contentDescription = null,
+                  tint = glass.accentCyan,
+                  modifier = Modifier.size(20.dp),
+                )
+              }
+            }
           }
 
           // -----------------------------------------------------------------

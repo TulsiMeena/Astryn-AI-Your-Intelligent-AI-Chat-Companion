@@ -1056,10 +1056,11 @@ fun ChatScreen(
   var inConvSearchQuery by rememberSaveable { mutableStateOf("") }
   var activeSearchMatchOrdinal by rememberSaveable { mutableIntStateOf(0) }
 
-  // Voice & Live Girlfriend Voice-to-Voice Call Mode State
+  // Voice & Persistent Background JARVIS Voice-to-Voice Call Mode State
+  val jarvisBgState by com.example.service.JarvisBackgroundVoiceManager.stateFlow.collectAsState()
   var isLiveVoiceMode by rememberSaveable { mutableStateOf(startWithLiveVoice) }
-  var liveGirlfriendMood by remember { mutableStateOf(LiveGirlfriendMood.NATKHAT) }
-  var liveWhisperMode by rememberSaveable { mutableStateOf(false) }
+  var liveGirlfriendMood by remember { mutableStateOf(jarvisBgState.selectedMood) }
+  var liveWhisperMode by rememberSaveable { mutableStateOf(jarvisBgState.isWhisperMode) }
   var liveAutoHandsFree by rememberSaveable { mutableStateOf(true) }
   var liveSessionOpenedAt by rememberSaveable { mutableStateOf(0L) }
   var lastLiveUserSpokenText by rememberSaveable { mutableStateOf("") }
@@ -1085,9 +1086,19 @@ fun ChatScreen(
       }
     }
 
-  LaunchedEffect(isListeningVoice, speakingMessageId, isNativeLiveAudioPlaying) {
+  LaunchedEffect(
+    isListeningVoice,
+    speakingMessageId,
+    isNativeLiveAudioPlaying,
+    jarvisBgState.isEffectiveListening,
+    jarvisBgState.isEffectiveSpeaking,
+  ) {
     AstrynSoundEngine.setVoiceBusy(
-      isListeningVoice || speakingMessageId != null || isNativeLiveAudioPlaying
+      isListeningVoice ||
+        speakingMessageId != null ||
+        isNativeLiveAudioPlaying ||
+        jarvisBgState.isEffectiveListening ||
+        jarvisBgState.isEffectiveSpeaking
     )
   }
 
@@ -1096,7 +1107,10 @@ fun ChatScreen(
       isVoiceSessionWanted = false
       voiceRetryHandler.removeCallbacksAndMessages(null)
       speechController.shutdown()
-      AstrynSoundEngine.setVoiceBusy(false)
+      // Never silence or disturb persistent Background JARVIS voice when leaving ChatScreen
+      if (!com.example.service.JarvisBackgroundVoiceManager.stateFlow.value.isActive) {
+        AstrynSoundEngine.setVoiceBusy(false)
+      }
       try {
         activeSpeechRecognizer?.destroy()
       } catch (_: Exception) {}
@@ -1483,78 +1497,27 @@ fun ChatScreen(
     }
   }
 
-  // Auto-read aloud completed AI responses in Live Voice Mode and surface real errors cleanly
-  LaunchedEffect(uiState.isGenerating, uiState.messages.size, isLiveVoiceMode, isNativeLiveAudioPlaying) {
-    if (isLiveVoiceMode && !uiState.isGenerating && !isNativeLiveAudioPlaying) {
-      val latestAssistant =
-        uiState.messages.lastOrNull {
-          it.role == MessageRole.MODEL &&
-            (it.status == MessageStatus.SUCCESS || it.status == MessageStatus.ERROR) &&
-            it.content.isNotBlank()
-        }
-      if (latestAssistant != null && latestAssistant.id != lastAutoSpokenMessageId) {
-        lastAutoSpokenMessageId = latestAssistant.id
-        if (latestAssistant.status == MessageStatus.ERROR) {
-          liveVoiceFeedbackMessage =
-            latestAssistant.errorMessage?.takeIf { it.isNotBlank() } ?: latestAssistant.content
-          return@LaunchedEffect
-        }
-        // Ensure SpeechRecognizer is stopped while TTS speaks so Android does not mute STREAM_MUSIC
-        if (isListeningVoice) {
-          isListeningVoice = false
-          isVoiceSessionWanted = false
-          try {
-            activeSpeechRecognizer?.stopListening()
-            activeSpeechRecognizer?.destroy()
-          } catch (_: Exception) {}
-          activeSpeechRecognizer = null
-        }
-        speechController.speakAsGirlfriend(
-          utteranceId = latestAssistant.id,
-          rawText = latestAssistant.content,
-          mood = liveGirlfriendMood,
-          onFinished = {
-            if (isLiveVoiceMode && liveAutoHandsFree && !isListeningVoice && !uiState.isGenerating) {
-              liveAutoListenTrigger++
-            }
-          },
-        )
-      }
-    }
-  }
-
-  // Greet the user with "Welcome boss! How can I help you?" once per Live Voice session
+  // Keep local ChatScreen STT/TTS out of the way while JarvisBackgroundVoiceManager owns Live Voice
   LaunchedEffect(isLiveVoiceMode) {
     if (isLiveVoiceMode) {
-      if (!hasSpokenInitialGreeting) {
-        hasSpokenInitialGreeting = true
-        liveSessionOpenedAt = System.currentTimeMillis()
-        lastLiveUserSpokenText = ""
-        liveVoiceFeedbackMessage = null
-        if (isListeningVoice) {
-          isListeningVoice = false
-          isVoiceSessionWanted = false
-          try {
-            activeSpeechRecognizer?.stopListening()
-            activeSpeechRecognizer?.destroy()
-          } catch (_: Exception) {}
-          activeSpeechRecognizer = null
-        }
-        lastAutoSpokenMessageId =
-          uiState.messages
-            .lastOrNull { it.role == MessageRole.MODEL && it.status == MessageStatus.SUCCESS }
-            ?.id
-        speechController.speakAsGirlfriend(
-          utteranceId = "live_jarvis_greeting_${System.currentTimeMillis()}",
-          rawText = LiveGirlfriendMood.DEFAULT_OPENING_GREETING,
-          mood = liveGirlfriendMood,
-          onFinished = {
-            if (isLiveVoiceMode && liveAutoHandsFree && !isListeningVoice && !uiState.isGenerating) {
-              liveAutoListenTrigger++
-            }
-          },
-        )
+      hasSpokenInitialGreeting = true
+      liveSessionOpenedAt = System.currentTimeMillis()
+      liveVoiceFeedbackMessage = null
+      speechController.stop()
+      if (isListeningVoice || isVoiceSessionWanted) {
+        isListeningVoice = false
+        isVoiceSessionWanted = false
+        voiceRetryHandler.removeCallbacksAndMessages(null)
+        try {
+          activeSpeechRecognizer?.stopListening()
+          activeSpeechRecognizer?.destroy()
+        } catch (_: Exception) {}
+        activeSpeechRecognizer = null
       }
+      lastAutoSpokenMessageId =
+        uiState.messages
+          .lastOrNull { it.role == MessageRole.MODEL && it.status == MessageStatus.SUCCESS }
+          ?.id
     } else {
       hasSpokenInitialGreeting = false
     }
@@ -1724,7 +1687,7 @@ fun ChatScreen(
           isGenerating = uiState.isGenerating,
           bookmarkCount = bookmarkedMessages.size,
           isSearchActive = showInConvSearch,
-          isLiveVoiceMode = isLiveVoiceMode,
+          isLiveVoiceMode = isLiveVoiceMode || jarvisBgState.isActive,
           onOpenPersonaSelector = {
             AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
             showPersonaDialog = true
@@ -1741,10 +1704,10 @@ fun ChatScreen(
             val next = !isLiveVoiceMode
             isLiveVoiceMode = next
             if (next) {
+              speechController.stop()
               AstrynSoundEngine.play(context, AstrynSoundEffect.VOICE_START, bypassVoiceBusyGuard = true)
             } else {
-              AstrynSoundEngine.play(context, AstrynSoundEffect.VOICE_STOP, bypassVoiceBusyGuard = true)
-              speechController.stop()
+              AstrynSoundEngine.play(context, AstrynSoundEffect.TAP, bypassVoiceBusyGuard = true)
             }
           },
           onOpenBookmarks = {
@@ -1754,6 +1717,95 @@ fun ChatScreen(
           onBack = onBack,
           onOpenMenu = onOpenMenu,
         )
+
+        // -----------------------------------------------------------------
+        // 1A. Persistent Background JARVIS Voice Status Pill (when minimized)
+        // -----------------------------------------------------------------
+        AnimatedVisibility(
+          visible = !isLiveVoiceMode && jarvisBgState.isActive,
+          enter = fadeIn(),
+          exit = fadeOut(),
+        ) {
+          Row(
+            modifier =
+              Modifier.fillMaxWidth()
+                .padding(horizontal = AppSpacing.screenHorizontal, vertical = 4.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(
+                  Brush.horizontalGradient(
+                    colors =
+                      listOf(
+                        Color(0xFF0C4A6E).copy(alpha = 0.88f),
+                        Color(0xFF1E1B4B).copy(alpha = 0.88f),
+                      )
+                  )
+                )
+                .border(AppBorder.hairline, Color(0xFF38BDF8), RoundedCornerShape(14.dp))
+                .clickable(role = Role.Button) { isLiveVoiceMode = true }
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .testTag("chat_bg_jarvis_active_bar"),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Outlined.GraphicEq,
+              contentDescription = null,
+              tint = Color(0xFF00F2FE),
+              modifier = Modifier.size(18.dp),
+            )
+            Column(modifier = Modifier.weight(1f)) {
+              Text(
+                text = "JARVIS Voice Background ON • ${jarvisBgState.formattedDuration}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                text = "${jarvisBgState.statusBadgeText} • Main screen ya Stop se band karein",
+                style = MaterialTheme.typography.labelSmall,
+                color = Color(0xFFBAE6FD),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            Box(
+              modifier =
+                Modifier.clip(AppRadius.shapePill)
+                  .background(Color(0xFF0284C7))
+                  .clickable(role = Role.Button) { isLiveVoiceMode = true }
+                  .padding(horizontal = 10.dp, vertical = 6.dp)
+                  .testTag("chat_bg_jarvis_open_button"),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text = "Open",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+              )
+            }
+            Box(
+              modifier =
+                Modifier.clip(AppRadius.shapePill)
+                  .background(Color(0xFFDC2626))
+                  .clickable(role = Role.Button) {
+                    com.example.service.JarvisBackgroundVoiceManager.stopSession(context)
+                  }
+                  .padding(horizontal = 10.dp, vertical = 6.dp)
+                  .testTag("chat_bg_jarvis_stop_button"),
+              contentAlignment = Alignment.Center,
+            ) {
+              Text(
+                text = "Stop",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+              )
+            }
+          }
+        }
 
         // -----------------------------------------------------------------
         // 1B. Collapsible In-Conversation Search Bar (Chat ke andar Search)
@@ -2418,58 +2470,39 @@ fun ChatScreen(
 
       LiveGirlfriendVoiceCallScreen(
         selectedMood = liveGirlfriendMood,
-        isListeningVoice = isListeningVoice,
-        isGenerating = uiState.isGenerating,
-        isSpeakingVoice = speakingMessageId != null,
+        isListeningVoice = jarvisBgState.isEffectiveListening,
+        isGenerating = jarvisBgState.isEffectiveProcessing,
+        isSpeakingVoice = jarvisBgState.isEffectiveSpeaking,
         autoHandsFree = liveAutoHandsFree,
-        lastUserSpokenText = lastLiveUserSpokenText,
-        lastGirlfriendReplyText = latestAssistantReply,
+        lastUserSpokenText = jarvisBgState.lastUserText.ifBlank { lastLiveUserSpokenText },
+        lastGirlfriendReplyText = jarvisBgState.lastAssistantText.ifBlank { latestAssistantReply },
         isWhisperMode = liveWhisperMode,
         onToggleWhisperMode = { enabled ->
           liveWhisperMode = enabled
           speechController.isWhisperMode = enabled
-          if (!isNativeLiveAudioPlaying) {
-            val line =
-              if (enabled) LiveGirlfriendMood.WHISPER_GREETING_LINE
-              else liveGirlfriendMood.greetingLine
-            speechController.speakAsGirlfriend(
-              utteranceId = "live_gf_whisper_${System.currentTimeMillis()}",
-              rawText = line,
-              mood = liveGirlfriendMood,
-            )
-          }
         },
         onSelectMood = { newMood ->
           liveGirlfriendMood = newMood
-          if (!isNativeLiveAudioPlaying) {
-            speechController.speakAsGirlfriend(
-              utteranceId = "live_gf_mood_${newMood.name}",
-              rawText = newMood.greetingLine,
-              mood = newMood,
-            )
-          }
         },
         onMoodSyncedByTool = { toolMood ->
           liveGirlfriendMood = toolMood
         },
-        onToggleTalkMic = handleToggleVoiceInput,
-        onToggleAutoHandsFree = { liveAutoHandsFree = !liveAutoHandsFree },
-        onReplayLastVoice = {
-          val textToReplay =
-            latestAssistantReply.ifBlank { liveGirlfriendMood.greetingLine }
-          speechController.speakAsGirlfriend(
-            utteranceId = "live_gf_replay_${System.currentTimeMillis()}",
-            rawText = textToReplay,
-            mood = liveGirlfriendMood,
-          )
+        onToggleTalkMic = {
+          com.example.service.JarvisBackgroundVoiceManager.toggleLiveMicrophone(context)
         },
+        onToggleAutoHandsFree = { liveAutoHandsFree = !liveAutoHandsFree },
+        onReplayLastVoice = {},
         onSendLivePrompt = { spokenOrQuickPrompt ->
           speechController.stop()
           lastLiveUserSpokenText = spokenOrQuickPrompt
-          viewModel.sendMessage(
-            promptOverride = spokenOrQuickPrompt,
-            liveVoiceMood = liveGirlfriendMood,
+          com.example.service.JarvisBackgroundVoiceManager.sendVoicePrompt(
+            context = context,
+            promptText = spokenOrQuickPrompt,
           )
+        },
+        onMinimizeToBackground = {
+          // Dismiss overlay only — keep JARVIS listening & speaking in background until stopped on Main Screen
+          isLiveVoiceMode = false
         },
         onEndCall = {
           isLiveVoiceMode = false
@@ -2482,20 +2515,7 @@ fun ChatScreen(
         onStopFallbackTts = {
           speechController.stop()
         },
-        onSpeakFallbackTts = { textToSpeak, mood ->
-          if (!isNativeLiveAudioPlaying) {
-            speechController.speakAsGirlfriend(
-              utteranceId = "live_gf_ws_text_${System.currentTimeMillis()}",
-              rawText = textToSpeak,
-              mood = mood,
-              onFinished = {
-                if (isLiveVoiceMode && liveAutoHandsFree && !isListeningVoice && !uiState.isGenerating) {
-                  liveAutoListenTrigger++
-                }
-              },
-            )
-          }
-        },
+        onSpeakFallbackTts = { _, _ -> },
         onNativeAudioActiveChanged = { isActive ->
           isNativeLiveAudioPlaying = isActive
           if (isActive) {
@@ -2510,6 +2530,7 @@ fun ChatScreen(
             lastLiveUserSpokenText = wsUser
           }
         },
+        conversationId = conversationId,
       )
     }
 

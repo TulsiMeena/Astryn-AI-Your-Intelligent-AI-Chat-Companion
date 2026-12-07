@@ -3,8 +3,6 @@ package com.example.ui.screens.chat
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
-import android.os.Handler
-import android.os.Looper
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -48,14 +46,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,26 +78,25 @@ import androidx.core.content.ContextCompat
 import com.example.data.api.GeminiLiveVoiceSession
 import com.example.data.api.LiveConnectionState
 import com.example.data.api.LiveGirlfriendMood
-import com.example.data.api.LiveVoiceInteractionState
-import com.example.service.ZoyaForegroundService
+import com.example.service.JarvisBackgroundVoiceManager
 import com.example.ui.audio.AstrynSoundEffect
 import com.example.ui.audio.AstrynSoundEngine
 import com.example.ui.theme.AppBorder
 import com.example.ui.theme.AppRadius
 import com.example.ui.theme.AppSpacing
 import com.example.ui.theme.LocalReducedMotion
-import kotlinx.coroutines.delay
 
 /**
  * Full-Screen Futuristic JARVIS-Level Voice-to-Voice Live AI Assistant Screen ("Aanya • JARVIS Core").
  *
- * Features:
- * - Speaks fluent, natural Hindi & Hinglish with JARVIS-grade analytical intelligence and live web grounding.
- * - Holographic Arc-Reactor Centerpiece (`220.dp`) with counter-rotating cybernetic HUD rings and
- *   real-time audio spectrum waveform bars.
- * - Instant Barge-In: Tapping the Arc-Reactor or Mic immediately interrupts ongoing speech and starts
- *   listening to the user's new Hindi/Hinglish voice command.
- * - Clean, uncluttered layout with a 3-button bottom call dock (Mute, Center Arc-Mic, End Call).
+ * Backed by the persistent Application-scoped [JarvisBackgroundVoiceManager] and
+ * [com.example.service.ZoyaForegroundService] so voice conversation continues uninterrupted when:
+ * - Minimizing this screen (Back / top-right button)
+ * - Returning to the Main Screen (Home)
+ * - Minimizing or closing the app or locking the phone screen
+ *
+ * Stops ONLY when the user explicitly taps the red End Call button, taps Stop Jarvis on the
+ * Main Screen, or taps Stop Jarvis in the persistent notification.
  */
 @Composable
 fun LiveGirlfriendVoiceCallScreen(
@@ -130,72 +124,21 @@ fun LiveGirlfriendVoiceCallScreen(
   onClearExternalVoiceFeedback: () -> Unit = {},
   onUserTranscriptFromWs: (String) -> Unit = {},
   onMoodSyncedByTool: (LiveGirlfriendMood) -> Unit = onSelectMood,
+  conversationId: String? = null,
+  onMinimizeToBackground: () -> Unit = onEndCall,
 ) {
   val context = LocalContext.current
   val reducedMotion = LocalReducedMotion.current
-  val mainHandler = remember { Handler(Looper.getMainLooper()) }
-  var callSeconds by remember { mutableIntStateOf(0) }
   var permissionFeedbackMessage by remember { mutableStateOf<String?>(null) }
 
-  val latestSelectedMood by rememberUpdatedState(selectedMood)
-  val latestIsListeningVoice by rememberUpdatedState(isListeningVoice)
-  val latestIsGenerating by rememberUpdatedState(isGenerating)
-  val latestIsSpeakingVoice by rememberUpdatedState(isSpeakingVoice)
-  val latestOnNativeAudioActiveChanged by rememberUpdatedState(onNativeAudioActiveChanged)
-  val latestOnStopFallbackTts by rememberUpdatedState(onStopFallbackTts)
-  val latestOnSpeakFallbackTts by rememberUpdatedState(onSpeakFallbackTts)
-  val latestOnUserTranscriptFromWs by rememberUpdatedState(onUserTranscriptFromWs)
-  val latestOnMoodSyncedByTool by rememberUpdatedState(onMoodSyncedByTool)
-  val latestOnToggleTalkMic by rememberUpdatedState(onToggleTalkMic)
+  val bgState by JarvisBackgroundVoiceManager.stateFlow.collectAsState()
+  val liveSnap = bgState.wsSnapshot
+  val effectiveMood = if (bgState.isActive) bgState.selectedMood else selectedMood
 
-  // Real-time Bidirectional Gemini Live WebSocket + AudioRecord/AudioTrack session
-  val liveWsSession = remember {
-    GeminiLiveVoiceSession(
-      onNativeAudioPlayingChanged = { isPlayingNative ->
-        latestOnNativeAudioActiveChanged(isPlayingNative)
-        if (isPlayingNative) {
-          latestOnStopFallbackTts()
-        }
-      },
-      onUserTranscriptDelta = { userTranscript ->
-        latestOnUserTranscriptFromWs(userTranscript)
-      },
-      onLiveTurnCompleteWithAudioFlag = { completedText, playedNativeAudio ->
-        if (!playedNativeAudio && completedText.isNotBlank()) {
-          latestOnSpeakFallbackTts(completedText, latestSelectedMood)
-        }
-      },
-      onInterrupted = {
-        latestOnStopFallbackTts()
-      },
-      onMoodChangedByTool = { toolMood ->
-        latestOnMoodSyncedByTool(toolMood)
-      },
-      onFallbackToDeviceVoiceRequested = {
-        mainHandler.post {
-          val hasAudioPerm =
-            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-              PackageManager.PERMISSION_GRANTED
-          if (
-            hasAudioPerm &&
-              !latestIsListeningVoice &&
-              !latestIsGenerating &&
-              !latestIsSpeakingVoice
-          ) {
-            latestOnToggleTalkMic()
-          }
-        }
-      },
-    )
-  }
-
-  val liveSnap by liveWsSession.stateFlow.collectAsState()
-
-  val isEffectiveListening =
-    (liveSnap.isMicRecording && !liveSnap.isMicMuted) || isListeningVoice
-  val isEffectiveSpeaking = liveSnap.isPlayingNativeAudio || isSpeakingVoice
-  val isEffectiveProcessing =
-    liveSnap.interactionState == LiveVoiceInteractionState.PROCESSING || isGenerating
+  val isEffectiveListening = bgState.isEffectiveListening || isListeningVoice
+  val isEffectiveSpeaking = bgState.isEffectiveSpeaking || isSpeakingVoice
+  val isEffectiveProcessing = bgState.isEffectiveProcessing || isGenerating
+  val isEffectiveMuted = bgState.isMuted || liveSnap.isMicMuted
 
   val notificationPermissionLauncher =
     rememberLauncherForActivityResult(
@@ -218,181 +161,94 @@ fun LiveGirlfriendVoiceCallScreen(
             } catch (_: Exception) {}
           }
         }
-        ZoyaForegroundService.startOrUpdate(
-          context = context,
-          mood = selectedMood,
-          statusText = LiveVoiceInteractionState.LISTENING.badgeText,
-          isMuted = liveSnap.isMicMuted,
-        )
-        if (liveWsSession.isLiveWebSocketReady()) {
-          liveWsSession.startMicrophoneStreaming(context)
-        } else {
-          onToggleTalkMic()
-        }
+        JarvisBackgroundVoiceManager.onMicrophonePermissionGranted(context)
       } else {
         permissionFeedbackMessage =
           "माइक परमिशन ज़रूरी है ताकि आन्या जार्विस आपकी आवाज़ सुन सके।"
       }
     }
 
+  // Start or attach to the persistent background JARVIS voice session (never killed on dispose!)
+  LaunchedEffect(Unit) {
+    JarvisBackgroundVoiceManager.startOrAttachSession(
+      context = context,
+      conversationId = conversationId,
+      mood = selectedMood,
+    )
+    val hasAudioPerm =
+      ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    if (hasAudioPerm) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val hasNotifPerm =
+          ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasNotifPerm) {
+          try {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+          } catch (_: Exception) {}
+        }
+      }
+      JarvisBackgroundVoiceManager.onMicrophonePermissionGranted(context)
+    } else {
+      try {
+        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+      } catch (_: Exception) {}
+    }
+  }
+
+  LaunchedEffect(bgState.wsSnapshot.isPlayingNativeAudio) {
+    onNativeAudioActiveChanged(bgState.wsSnapshot.isPlayingNativeAudio)
+  }
+
+  LaunchedEffect(bgState.lastUserText) {
+    if (bgState.lastUserText.isNotBlank()) {
+      onUserTranscriptFromWs(bgState.lastUserText)
+    }
+  }
+
+  LaunchedEffect(bgState.selectedMood) {
+    if (bgState.isActive && bgState.selectedMood != selectedMood) {
+      onMoodSyncedByTool(bgState.selectedMood)
+    }
+  }
+
   val handleToggleLiveMicrophone: () -> Unit = {
     onClearExternalVoiceFeedback()
-    // Barge-in: if Aanya JARVIS is speaking, interrupt playback immediately so user can command
-    if (isEffectiveSpeaking) {
-      liveWsSession.interruptPlayback()
-      onStopFallbackTts()
-    }
-
-    if (liveSnap.isMicRecording || isListeningVoice) {
-      AstrynSoundEngine.play(context, AstrynSoundEffect.VOICE_STOP, bypassVoiceBusyGuard = true)
-      if (liveSnap.isMicRecording) {
-        liveWsSession.stopMicrophoneStreaming()
-      }
-      if (isListeningVoice) {
-        onToggleTalkMic()
-      }
-      ZoyaForegroundService.stop(context)
+    JarvisBackgroundVoiceManager.clearFeedback()
+    val hasAudioPerm =
+      ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+        PackageManager.PERMISSION_GRANTED
+    if (hasAudioPerm) {
+      permissionFeedbackMessage = null
+      JarvisBackgroundVoiceManager.toggleLiveMicrophone(context)
     } else {
-      val hasAudioPerm =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-          PackageManager.PERMISSION_GRANTED
-      if (hasAudioPerm) {
-        permissionFeedbackMessage = null
-        AstrynSoundEngine.play(context, AstrynSoundEffect.VOICE_START, bypassVoiceBusyGuard = true)
-        if (liveSnap.isMicMuted) {
-          liveWsSession.toggleMicMuted()
-        }
-        ZoyaForegroundService.startOrUpdate(
-          context = context,
-          mood = selectedMood,
-          statusText = LiveVoiceInteractionState.LISTENING.badgeText,
-          isMuted = false,
-        )
-        if (liveWsSession.isLiveWebSocketReady()) {
-          liveWsSession.startMicrophoneStreaming(context)
-        } else {
-          onToggleTalkMic()
-        }
-      } else {
-        try {
-          audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        } catch (_: Exception) {
-          permissionFeedbackMessage = "माइक परमिशन शुरू नहीं हो सकी।"
-        }
+      try {
+        audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+      } catch (_: Exception) {
+        permissionFeedbackMessage = "माइक परमिशन शुरू नहीं हो सकी।"
       }
     }
   }
 
-  // Hands-free auto-listen trigger after greeting or completed AI speech turn
-  LaunchedEffect(autoListenTrigger) {
-    if (
-      autoListenTrigger > 0 &&
-        autoHandsFree &&
-        !liveSnap.isMicRecording &&
-        !isListeningVoice &&
-        !liveSnap.isMicMuted &&
-        !isEffectiveSpeaking &&
-        !isEffectiveProcessing
-    ) {
-      val hasAudioPerm =
-        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-          PackageManager.PERMISSION_GRANTED
-      if (hasAudioPerm) {
-        onClearExternalVoiceFeedback()
-        if (liveWsSession.isLiveWebSocketReady()) {
-          liveWsSession.startMicrophoneStreaming(context)
-        } else {
-          onToggleTalkMic()
-        }
-      }
-    }
+  // Minimizing keeps JARVIS alive in the background until explicitly turned off on Main Screen / End Call
+  val handleMinimizeKeepBackground: () -> Unit = {
+    AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
+    onMinimizeToBackground()
   }
 
+  // Explicit End Call completely shuts down JARVIS & Foreground Service
   val handleCleanEndCall: () -> Unit = {
-    AstrynSoundEngine.play(context, AstrynSoundEffect.VOICE_STOP, bypassVoiceBusyGuard = true)
-    AstrynSoundEngine.setVoiceBusy(false)
-    liveWsSession.interruptPlayback()
-    liveWsSession.disconnect()
+    JarvisBackgroundVoiceManager.stopSession(context)
     onStopFallbackTts()
-    ZoyaForegroundService.stop(context)
     onNativeAudioActiveChanged(false)
     onEndCall()
   }
 
-  BackHandler(onBack = handleCleanEndCall)
+  // Back minimizes the overlay while keeping JARVIS running in the background
+  BackHandler(onBack = handleMinimizeKeepBackground)
 
-  LaunchedEffect(selectedMood) {
-    liveWsSession.connectIfPossible(selectedMood)
-  }
-
-  LaunchedEffect(isSpeakingVoice) {
-    liveWsSession.setExternalTtsSpeaking(isSpeakingVoice)
-  }
-
-  LaunchedEffect(isWhisperMode) {
-    liveWsSession.setWhisperMode(isWhisperMode)
-  }
-
-  LaunchedEffect(isEffectiveListening, isEffectiveSpeaking) {
-    AstrynSoundEngine.setVoiceBusy(isEffectiveListening || isEffectiveSpeaking)
-  }
-
-  LaunchedEffect(
-    isEffectiveListening,
-    liveSnap.isMicMuted,
-    isEffectiveSpeaking,
-    selectedMood,
-  ) {
-    if (isEffectiveListening || isEffectiveSpeaking) {
-      val badge =
-        when {
-          liveSnap.isMicMuted -> LiveVoiceInteractionState.MUTED.badgeText
-          isEffectiveListening -> LiveVoiceInteractionState.LISTENING.badgeText
-          isEffectiveSpeaking -> LiveVoiceInteractionState.SPEAKING.badgeText
-          else -> LiveVoiceInteractionState.IDLE.badgeText
-        }
-      ZoyaForegroundService.startOrUpdate(
-        context = context,
-        mood = selectedMood,
-        statusText = badge,
-        isMuted = liveSnap.isMicMuted,
-      )
-    }
-  }
-
-  DisposableEffect(Unit) {
-    ZoyaForegroundService.onNotificationToggleMute = {
-      liveWsSession.toggleMicMuted()
-    }
-    ZoyaForegroundService.onNotificationEndCall = {
-      AstrynSoundEngine.setVoiceBusy(false)
-      liveWsSession.disconnect()
-      onStopFallbackTts()
-      onEndCall()
-    }
-    onDispose {
-      AstrynSoundEngine.setVoiceBusy(false)
-      ZoyaForegroundService.onNotificationToggleMute = null
-      ZoyaForegroundService.onNotificationEndCall = null
-      ZoyaForegroundService.stop(context)
-      liveWsSession.shutdown()
-      onNativeAudioActiveChanged(false)
-    }
-  }
-
-  LaunchedEffect(Unit) {
-    while (true) {
-      delay(1000L)
-      callSeconds++
-    }
-  }
-
-  val formattedDuration =
-    remember(callSeconds) {
-      val mins = callSeconds / 60
-      val secs = callSeconds % 60
-      String.format(java.util.Locale.US, "%02d:%02d", mins, secs)
-    }
+  val formattedDuration = bgState.formattedDuration
 
   val infiniteTransition = rememberInfiniteTransition(label = "jarvis_arc_reactor")
   val pulseFast by
@@ -472,7 +328,7 @@ fun LiveGirlfriendVoiceCallScreen(
   // Futuristic JARVIS Arc-Reactor Color Palette
   val primaryAuraColor =
     when {
-      liveSnap.isMicMuted -> Color(0xFFF59E0B) // Tactical Amber when muted
+      isEffectiveMuted -> Color(0xFFF59E0B) // Tactical Amber when muted
       isEffectiveListening -> Color(0xFF00F2FE) // Arc-Reactor Electric Cyan when listening
       isEffectiveProcessing -> Color(0xFF38BDF8) // Deep Hologram Sky-Blue when scanning/thinking
       isEffectiveSpeaking -> Color(0xFF06B6D4) // High-Energy Cyan-Teal when JARVIS speaks
@@ -481,7 +337,7 @@ fun LiveGirlfriendVoiceCallScreen(
 
   val secondaryAuraColor =
     when {
-      liveSnap.isMicMuted -> Color(0xFFD97706)
+      isEffectiveMuted -> Color(0xFFD97706)
       isEffectiveListening -> Color(0xFF10B981)
       isEffectiveProcessing -> Color(0xFF818CF8)
       isEffectiveSpeaking -> Color(0xFF3B82F6)
@@ -502,15 +358,17 @@ fun LiveGirlfriendVoiceCallScreen(
     }
 
   val displayedUserText =
-    liveSnap.lastUserTranscript.ifBlank { lastUserSpokenText }
+    bgState.lastUserText.ifBlank { liveSnap.lastUserTranscript.ifBlank { lastUserSpokenText } }
 
   val displayedGirlfriendText =
     when {
+      bgState.lastAssistantText.isNotBlank() ->
+        GeminiLiveVoiceSession.cleanForGirlfriendSpeech(bgState.lastAssistantText)
       liveSnap.liveAssistantTranscript.isNotBlank() ->
         GeminiLiveVoiceSession.cleanForGirlfriendSpeech(liveSnap.liveAssistantTranscript)
       lastGirlfriendReplyText.isNotBlank() ->
         GeminiLiveVoiceSession.cleanForGirlfriendSpeech(lastGirlfriendReplyText)
-      else -> selectedMood.greetingLine
+      else -> effectiveMood.greetingLine
     }
 
   Scaffold(
@@ -570,11 +428,11 @@ fun LiveGirlfriendVoiceCallScreen(
             val statusModeLabel =
               when {
                 liveSnap.connectionState == LiveConnectionState.CONNECTED_READY &&
-                  liveSnap.isSetupComplete -> "JARVIS LIVE"
+                  liveSnap.isSetupComplete -> "JARVIS LIVE • BG ON"
                 liveSnap.connectionState == LiveConnectionState.CONNECTING ||
                   liveSnap.connectionState == LiveConnectionState.HANDSHAKING ||
-                  liveSnap.connectionState == LiveConnectionState.RECONNECTING -> "JARVIS SYNC"
-                else -> "JARVIS VOICE"
+                  liveSnap.connectionState == LiveConnectionState.RECONNECTING -> "JARVIS SYNC • BG ON"
+                else -> "JARVIS VOICE • BG ON"
               }
             Text(
               text = "$statusModeLabel • $formattedDuration",
@@ -586,14 +444,14 @@ fun LiveGirlfriendVoiceCallScreen(
 
           Box(
             modifier =
-              Modifier.size(36.dp)
+              Modifier.size(48.dp)
                 .clip(CircleShape)
                 .background(Color.White.copy(alpha = 0.08f))
                 .border(AppBorder.hairline, Color(0x6600F2FE), CircleShape)
-                .clickable(role = Role.Button, onClick = handleCleanEndCall)
+                .clickable(role = Role.Button, onClick = handleMinimizeKeepBackground)
                 .semantics {
                   role = Role.Button
-                  contentDescription = "Close live voice assistant"
+                  contentDescription = "Minimize live voice assistant and keep running in background"
                 }
                 .testTag("live_voice_close_header_button"),
             contentAlignment = Alignment.Center,
@@ -619,10 +477,12 @@ fun LiveGirlfriendVoiceCallScreen(
             modifier = Modifier.testTag("live_voice_persona_title"),
           )
           Text(
-            text = selectedMood.subtitle,
+            text = "${effectiveMood.subtitle} • Background Active",
             style = MaterialTheme.typography.labelSmall,
             color = Color(0xFF7DD3FC),
             textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
           )
         }
 
@@ -635,7 +495,7 @@ fun LiveGirlfriendVoiceCallScreen(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           LiveGirlfriendMood.entries.forEach { mood ->
-            val isSelected = mood == selectedMood
+            val isSelected = mood == effectiveMood
             Box(
               modifier =
                 Modifier.clip(AppRadius.shapePill)
@@ -655,7 +515,7 @@ fun LiveGirlfriendVoiceCallScreen(
                   )
                   .clickable(role = Role.Button) {
                     AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
-                    liveWsSession.interruptPlayback()
+                    JarvisBackgroundVoiceManager.selectMood(context, mood)
                     onSelectMood(mood)
                   }
                   .padding(horizontal = 12.dp, vertical = 6.dp)
@@ -672,7 +532,7 @@ fun LiveGirlfriendVoiceCallScreen(
           }
 
           // Whisper / Late-Night ASMR Mode Toggle Pill
-          val activeWhisper = isWhisperMode || liveSnap.isWhisperMode
+          val activeWhisper = isWhisperMode || bgState.isWhisperMode || liveSnap.isWhisperMode
           Box(
             modifier =
               Modifier.clip(AppRadius.shapePill)
@@ -696,8 +556,7 @@ fun LiveGirlfriendVoiceCallScreen(
                     context,
                     if (nextWhisper) AstrynSoundEffect.TOGGLE_ON else AstrynSoundEffect.TOGGLE_OFF,
                   )
-                  liveWsSession.interruptPlayback()
-                  liveWsSession.setWhisperMode(nextWhisper)
+                  JarvisBackgroundVoiceManager.setWhisperMode(context, nextWhisper)
                   onToggleWhisperMode(nextWhisper)
                 }
                 .padding(horizontal = 12.dp, vertical = 6.dp)
@@ -715,6 +574,7 @@ fun LiveGirlfriendVoiceCallScreen(
 
         val activeBannerMessage =
           permissionFeedbackMessage?.takeIf { it.isNotBlank() }
+            ?: bgState.feedbackMessage?.takeIf { it.isNotBlank() }
             ?: externalVoiceFeedback?.takeIf { it.isNotBlank() }
         if (!activeBannerMessage.isNullOrBlank()) {
           Row(
@@ -788,7 +648,6 @@ fun LiveGirlfriendVoiceCallScreen(
             val strokeOuter = 2.dp.toPx()
             val strokeInner = 3.dp.toPx()
 
-            // Outer rotating segmented HUD arc ring
             rotate(degrees = outerRingRotation) {
               for (angle in 0 until 360 step 45) {
                 drawArc(
@@ -801,7 +660,6 @@ fun LiveGirlfriendVoiceCallScreen(
               }
             }
 
-            // Counter-rotating inner tactical ring
             val inset = 18.dp.toPx()
             rotate(degrees = innerRingRotation) {
               for (angle in 0 until 360 step 60) {
@@ -885,11 +743,11 @@ fun LiveGirlfriendVoiceCallScreen(
         Text(
           text =
             when {
-              liveSnap.isMicMuted -> "माइक म्यूट है — बात करने के लिए अनम्यूट करो यार"
-              isEffectiveListening -> "सुन रही हूँ यार… आराम से बोलो"
-              isEffectiveProcessing -> "आन्या सोच रही है…"
+              isEffectiveMuted -> "माइक म्यूट है — बात करने के लिए अनम्यूट करो यार"
+              isEffectiveListening -> "सुन रही हूँ यार… बैकग्राउंड में भी चालू रहेगी"
+              isEffectiveProcessing -> "आन्या जार्विस सोच रही है…"
               isEffectiveSpeaking -> "आन्या बोल रही है… (बीच में बोलने के लिए टैप करो)"
-              else -> "ऑर्ब या माइक दबाओ और अपने दोस्त की तरह बात करो"
+              else -> "ऑर्ब या माइक दबाओ — ऐप बंद करने पर भी यह चालू रहेगी"
             },
           style = MaterialTheme.typography.bodyLarge,
           fontWeight = FontWeight.Bold,
@@ -907,6 +765,7 @@ fun LiveGirlfriendVoiceCallScreen(
               .border(AppBorder.hairline, Color(0x6600F2FE), RoundedCornerShape(18.dp))
               .clickable(role = Role.Button) {
                 AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
+                JarvisBackgroundVoiceManager.replayLastAssistantVoice(context)
                 onReplayLastVoice()
               }
               .padding(horizontal = 16.dp, vertical = 14.dp)
@@ -928,7 +787,7 @@ fun LiveGirlfriendVoiceCallScreen(
 
           val safeSubtitleText =
             if (GeminiLiveVoiceSession.isErrorOrSystemDiagnosticText(displayedGirlfriendText)) {
-              selectedMood.greetingLine
+              effectiveMood.greetingLine
             } else {
               displayedGirlfriendText
             }
@@ -949,10 +808,10 @@ fun LiveGirlfriendVoiceCallScreen(
         val quickCommandItems =
           remember {
             listOf(
+              "👑 Founder & App" to "Astryn AI app aur uske founder Amit Meena ke baare mein batao",
               "⚡ System Status" to "Check JARVIS system status and tell me how you can help me today",
               "🎙️ AI Voice Info" to "Tumhari Dual-Engine AI voice kaise kaam karti hai?",
               "🧠 Smart Idea" to "Mujhe koi naya smart business aur AI startup idea batao",
-              "💻 Coding Help" to "Coding aur app development mein clean logic kaise likhein?",
               "🔢 25 * 48 Hisaab" to "25 into 48 kitna hota hai?",
             )
           }
@@ -972,11 +831,7 @@ fun LiveGirlfriendVoiceCallScreen(
                   .border(AppBorder.hairline, Color(0x6600F2FE), AppRadius.shapePill)
                   .clickable(role = Role.Button) {
                     AstrynSoundEngine.play(context, AstrynSoundEffect.TAP)
-                    liveWsSession.interruptPlayback()
-                    onStopFallbackTts()
-                    if (!liveWsSession.isLiveWebSocketReady() || !liveWsSession.sendClientTextTurn(promptText)) {
-                      onSendLivePrompt(promptText)
-                    }
+                    JarvisBackgroundVoiceManager.sendVoicePrompt(context, promptText)
                   }
                   .padding(horizontal = 12.dp, vertical = 7.dp)
                   .testTag("live_voice_quick_chip_$idx"),
@@ -1015,37 +870,34 @@ fun LiveGirlfriendVoiceCallScreen(
               Modifier.size(50.dp)
                 .clip(CircleShape)
                 .background(
-                  if (liveSnap.isMicMuted) Color(0x33F59E0B) else Color.White.copy(alpha = 0.08f)
+                  if (isEffectiveMuted) Color(0x33F59E0B) else Color.White.copy(alpha = 0.08f)
                 )
                 .border(
                   AppBorder.hairline,
-                  if (liveSnap.isMicMuted) Color(0xFFF59E0B) else Color(0x6600F2FE),
+                  if (isEffectiveMuted) Color(0xFFF59E0B) else Color(0x6600F2FE),
                   CircleShape,
                 )
                 .clickable(role = Role.Button) {
                   AstrynSoundEngine.play(context, AstrynSoundEffect.TAP, bypassVoiceBusyGuard = true)
-                  liveWsSession.toggleMicMuted()
-                  if (isListeningVoice) {
-                    onToggleTalkMic()
-                  }
+                  JarvisBackgroundVoiceManager.toggleMute(context)
                 }
                 .semantics {
                   role = Role.Button
                   contentDescription =
-                    if (liveSnap.isMicMuted) "Unmute microphone" else "Mute microphone"
+                    if (isEffectiveMuted) "Unmute microphone" else "Mute microphone"
                 }
                 .testTag("chat_live_voice_mute_button"),
             contentAlignment = Alignment.Center,
           ) {
             Icon(
-              imageVector = if (liveSnap.isMicMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic,
+              imageVector = if (isEffectiveMuted) Icons.Outlined.MicOff else Icons.Outlined.Mic,
               contentDescription = null,
-              tint = if (liveSnap.isMicMuted) Color(0xFFFBBF24) else Color(0xFFE0F2FE),
+              tint = if (isEffectiveMuted) Color(0xFFFBBF24) else Color(0xFFE0F2FE),
               modifier = Modifier.size(22.dp),
             )
           }
           Text(
-            text = if (liveSnap.isMicMuted) "Unmute" else "Mute",
+            text = if (isEffectiveMuted) "Unmute" else "Mute",
             style = MaterialTheme.typography.labelSmall,
             color = Color(0xFFBAE6FD),
           )
