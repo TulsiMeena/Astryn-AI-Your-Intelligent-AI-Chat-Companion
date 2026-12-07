@@ -355,6 +355,7 @@ fun CodeRunnerPreviewDialog(
           when (activeTab) {
             CodeRunnerTab.PREVIEW -> {
               Box(modifier = Modifier.fillMaxSize()) {
+                val loadKey = "$reloadTrigger:${htmlPayload.hashCode()}:${htmlPayload.length}"
                 AndroidView(
                   factory = { ctx ->
                     WebView(ctx).apply {
@@ -362,16 +363,21 @@ fun CodeRunnerPreviewDialog(
                       settings.domStorageEnabled = true
                       settings.loadWithOverviewMode = true
                       settings.useWideViewPort = true
-                      settings.allowContentAccess = true
+                      settings.allowContentAccess = false
+                      settings.allowFileAccess = false
+                      settings.setGeolocationEnabled(false)
 
                       webChromeClient =
                         object : WebChromeClient() {
                           override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             if (consoleMessage != null) {
+                              if (consoleLogs.size >= 200) {
+                                consoleLogs.removeAt(0)
+                              }
                               consoleLogs.add(
                                 ConsoleLogEntry(
                                   level = consoleMessage.messageLevel().name,
-                                  message = consoleMessage.message().orEmpty(),
+                                  message = consoleMessage.message().orEmpty().take(1000),
                                 )
                               )
                             }
@@ -393,15 +399,31 @@ fun CodeRunnerPreviewDialog(
                             view: WebView?,
                             request: WebResourceRequest?,
                           ): Boolean {
-                            return false // Keep inside sandbox
+                            val targetUrl = request?.url?.toString().orEmpty()
+                            val isSandboxInternal =
+                              targetUrl.startsWith("https://astryn.local/") ||
+                                targetUrl == "about:blank"
+                            return !isSandboxInternal
                           }
                         }
 
+                      tag = loadKey
                       loadDataWithBaseURL("https://astryn.local/", htmlPayload, "text/html", "UTF-8", null)
                     }
                   },
                   update = { webView ->
-                    webView.loadDataWithBaseURL("https://astryn.local/", htmlPayload, "text/html", "UTF-8", null)
+                    if (webView.tag != loadKey) {
+                      webView.tag = loadKey
+                      isWebViewLoading = true
+                      webView.loadDataWithBaseURL("https://astryn.local/", htmlPayload, "text/html", "UTF-8", null)
+                    }
+                  },
+                  onRelease = { webView ->
+                    webView.stopLoading()
+                    webView.loadUrl("about:blank")
+                    webView.clearHistory()
+                    webView.removeAllViews()
+                    webView.destroy()
                   },
                   modifier = Modifier.fillMaxSize().testTag("code_runner_webview"),
                 )
@@ -629,6 +651,7 @@ fun buildRunnableHtml(
     }
 
     lowerLang in listOf("javascript", "js") -> {
+      val safeJsCode = rawCode.replace(Regex("</script", RegexOption.IGNORE_CASE), "<\\/script")
       """
       <!DOCTYPE html>
       <html>
@@ -664,7 +687,7 @@ fun buildRunnableHtml(
             out.textContent += args.map(a => typeof a === 'object' ? JSON.stringify(a, null, 2) : String(a)).join(' ') + '\n';
           };
           try {
-            $rawCode
+            $safeJsCode
           } catch(e) {
             out.textContent += '\nError: ' + e.message;
             console.error(e);
@@ -679,6 +702,11 @@ fun buildRunnableHtml(
       // General code output viewer for Python, Kotlin, JSON, etc.
       val escaped =
         rawCode
+          .replace("&", "&amp;")
+          .replace("<", "&lt;")
+          .replace(">", "&gt;")
+      val escapedLang =
+        lang
           .replace("&", "&amp;")
           .replace("<", "&lt;")
           .replace(">", "&gt;")
@@ -707,7 +735,7 @@ fun buildRunnableHtml(
         </style>
       </head>
       <body>
-        <h4 style="margin-top:0; color:#00F2FE;">$lang Output Preview</h4>
+        <h4 style="margin-top:0; color:#00F2FE;">$escapedLang Output Preview</h4>
         <div class="box">$escaped</div>
       </body>
       </html>

@@ -818,11 +818,16 @@ class UserPreferencesRepository(
         if (it.isBlank() || it.equals("AI Explorer", ignoreCase = true)) "Pro Member" else it
       }
     val existingRegistryUid = getCanonicalUidForEmail(cleanEmail).orEmpty()
+    val incomingUid = uid.trim()
     val resolvedUid =
-      uid.trim().ifBlank {
-        existingRegistryUid.ifBlank {
-          "uid_${cleanEmail.hashCode().toUInt()}"
-        }
+      when {
+        incomingUid.isBlank() ->
+          existingRegistryUid.ifBlank { "uid_${cleanEmail.hashCode().toUInt()}" }
+        incomingUid.startsWith("uid_") &&
+          existingRegistryUid.isNotBlank() &&
+          !existingRegistryUid.startsWith("uid_") ->
+          existingRegistryUid
+        else -> incomingUid
       }
     val resolvedRefresh =
       refreshToken.trim().ifBlank {

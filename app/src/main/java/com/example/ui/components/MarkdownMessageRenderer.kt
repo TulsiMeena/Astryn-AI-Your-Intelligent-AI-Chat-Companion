@@ -1916,8 +1916,8 @@ internal fun buildInlineMarkdownAnnotatedString(
 
         // [Label](url)
         token.startsWith("[") && match.groups[6] != null && match.groups[7] != null -> {
-          val label = match.groups[6]!!.value
-          val url = match.groups[7]!!.value.trim()
+          val label = match.groups[6]?.value.orEmpty()
+          val url = match.groups[7]?.value?.trim().orEmpty()
           if (SafeMarkdownParser.isSafeExternalUrl(url)) {
             pushStringAnnotation(tag = URL_ANNOTATION_TAG, annotation = url)
             pushStyle(

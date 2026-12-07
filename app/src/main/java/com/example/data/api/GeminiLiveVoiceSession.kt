@@ -326,13 +326,13 @@ class GeminiLiveVoiceSession(
     private const val MAX_PLAYBACK_QUEUE_CHUNKS = 600
     private const val MAX_RECONNECT_ATTEMPTS = 3
 
-    // Adaptive barge-in & VAD silence flush thresholds
+    // Adaptive barge-in & VAD silence flush thresholds (tuned for snappy <1s turn-taking)
     private const val MIC_VOICE_ACTIVE_RMS_THRESHOLD = 260.0
-    private const val MIC_SILENCE_TURN_END_MS = 1650L
+    private const val MIC_SILENCE_TURN_END_MS = 750L
     private const val BARGE_IN_RMS_THRESHOLD_WITH_AEC = 2200.0
     private const val BARGE_IN_RMS_THRESHOLD_NO_AEC = 4200.0
     private const val BARGE_IN_REQUIRED_CONSECUTIVE_FRAMES = 8 // ~240ms at 30ms/chunk
-    private const val ECHO_TAIL_COOLDOWN_MS = 480L
+    private const val ECHO_TAIL_COOLDOWN_MS = 260L
     private const val LIVE_POLL_TIMEOUT_ACTIVE_MS = 650L
     private const val LIVE_POLL_TIMEOUT_IDLE_MS = 180L
 

@@ -162,6 +162,7 @@ import com.example.data.model.MessageRole
 import com.example.data.model.MessageStatus
 import com.example.data.model.WebCitation
 import com.example.data.repository.AiPersona
+import com.example.service.JarvisBackgroundVoiceManager
 import com.example.ui.audio.AstrynSoundEffect
 import com.example.ui.audio.AstrynSoundEngine
 import com.example.ui.components.AmbientGlassBackground
@@ -212,6 +213,10 @@ class AstrynSpeechController(
   private var utteranceCompletionCallback: (() -> Unit)? = null
   private var lastSpokenTextByMessage: Pair<String, String>? = null
   private var activeFinalChunkId: String? = null
+  @Volatile private var streamChunkCounter: Int = 0
+  @Volatile private var streamLastQueuedChunkId: String? = null
+  @Volatile private var lastCompletedChunkId: String? = null
+  @Volatile private var streamIsHindiActive: Boolean = false
   private var audioFocusRequest: AudioFocusRequest? = null
   var activeMessageId: String? = null
     private set
@@ -421,6 +426,9 @@ class AstrynSpeechController(
                 }
 
                 override fun onDone(utteranceId: String?) {
+                  if (utteranceId != null) {
+                    lastCompletedChunkId = utteranceId
+                  }
                   val isFinalChunk =
                     utteranceId != null &&
                       (utteranceId == activeFinalChunkId ||
@@ -439,6 +447,7 @@ class AstrynSpeechController(
                       ) {
                         activeFinalChunkId = null
                         activeMessageId = null
+                        streamLastQueuedChunkId = null
                         abandonSpeechAudioFocus()
                         AstrynSoundEngine.setVoiceBusy(false)
                         onSpeakingMessageChanged(null)
@@ -447,7 +456,7 @@ class AstrynSpeechController(
                         cb?.invoke()
                       }
                     },
-                    450L,
+                    120L,
                   )
                 }
 
@@ -786,6 +795,129 @@ class AstrynSpeechController(
     return true
   }
 
+  /**
+   * Starts a real-time sentence-level streaming TTS session so JARVIS speaks the very first
+   * sentence immediately as tokens arrive instead of waiting for the entire LLM response.
+   */
+  fun beginGirlfriendStream(
+    utteranceId: String,
+    mood: LiveGirlfriendMood,
+    onFinished: (() -> Unit)? = null,
+  ): Boolean {
+    val engine = tts
+    if (!isEngineReady || engine == null) return false
+
+    pendingUtterance = null
+    pendingGirlfriendUtterance = null
+    streamChunkCounter = 0
+    streamLastQueuedChunkId = null
+    lastCompletedChunkId = null
+    activeMessageId = utteranceId
+    activeFinalChunkId = "${utteranceId}__chunk_pending"
+    utteranceCompletionCallback = onFinished
+    requestSpeechAudioFocus()
+    ensureMediaStreamAudible()
+    AstrynSoundEngine.setVoiceBusy(true)
+    onSpeakingMessageChanged(utteranceId)
+
+    val targetPitch =
+      if (isWhisperMode) LiveGirlfriendMood.WHISPER_VOICE_PITCH else mood.voicePitch
+    val targetRate =
+      if (isWhisperMode) LiveGirlfriendMood.WHISPER_VOICE_RATE else mood.voiceRate
+    streamIsHindiActive =
+      applyZoyaFemaleVoiceAndLocale(
+        engine = engine,
+        targetPitch = targetPitch,
+        targetRate = targetRate,
+      )
+    return true
+  }
+
+  /**
+   * Queues a single streamed sentence onto the active TTS session (`QUEUE_FLUSH` on first chunk,
+   * `QUEUE_ADD` on subsequent chunks) for near-zero first-audio latency.
+   */
+  fun enqueueGirlfriendStreamSentence(
+    utteranceId: String,
+    rawSentence: String,
+    mood: LiveGirlfriendMood,
+    isFirstChunk: Boolean,
+  ): Boolean {
+    val engine = tts
+    if (!isEngineReady || engine == null || activeMessageId != utteranceId) return false
+    val cleanSpeech = GeminiLiveVoiceSession.cleanForGirlfriendSpeech(rawSentence)
+    if (cleanSpeech.isBlank()) return false
+
+    val speakableText =
+      if (streamIsHindiActive) {
+        cleanSpeech
+          .replace("...", ", ")
+          .replace("…", ", ")
+          .replace("—", ", ")
+          .replace(" - ", ", ")
+      } else {
+        GeminiLiveVoiceSession.toHumanFriendSpokenPhonetics(cleanSpeech)
+          .ifBlank { GeminiLiveVoiceSession.transliterateDevanagariToHinglish(cleanSpeech) }
+      }
+    if (speakableText.isBlank()) return false
+
+    val targetVolume = if (isWhisperMode) 0.68f else 1.0f
+    val params =
+      Bundle().apply {
+        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, targetVolume)
+        putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+      }
+
+    val subChunks = splitIntoSpeakableChunks(speakableText)
+    var queuedAny = false
+    for ((idx, piece) in subChunks.withIndex()) {
+      val chunkId = "${utteranceId}__chunk_${streamChunkCounter++}"
+      val queueMode =
+        if (isFirstChunk && idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+      val res = engine.speak(piece, queueMode, params, chunkId)
+      if (res != TextToSpeech.ERROR) {
+        streamLastQueuedChunkId = chunkId
+        queuedAny = true
+      }
+    }
+    if (queuedAny) {
+      lastSpokenTextByMessage = utteranceId to cleanSpeech
+    }
+    return queuedAny
+  }
+
+  /**
+   * Marks the streaming TTS session as complete so `onDone` fires the completion callback
+   * right after the last queued sentence finishes playing (or immediately if it already finished).
+   */
+  fun finishGirlfriendStream(utteranceId: String, hasSpokenAnyChunk: Boolean) {
+    if (activeMessageId != utteranceId) return
+    val finalId = streamLastQueuedChunkId
+    if (!hasSpokenAnyChunk || finalId == null) {
+      clearSpeakingAfterFailure(utteranceId)
+      return
+    }
+    activeFinalChunkId = finalId
+    if (lastCompletedChunkId == finalId) {
+      mainHandler.postDelayed(
+        {
+          if (activeMessageId == utteranceId && activeFinalChunkId == finalId) {
+            activeFinalChunkId = null
+            activeMessageId = null
+            streamLastQueuedChunkId = null
+            abandonSpeechAudioFocus()
+            AstrynSoundEngine.setVoiceBusy(false)
+            onSpeakingMessageChanged(null)
+            val cb = utteranceCompletionCallback
+            utteranceCompletionCallback = null
+            cb?.invoke()
+          }
+        },
+        120L,
+      )
+    }
+  }
+
   private fun clearSpeakingAfterFailure(utteranceId: String) {
     mainHandler.post {
       if (activeMessageId == utteranceId) {
@@ -924,6 +1056,8 @@ class AstrynSpeechController(
     utteranceCompletionCallback = null
     activeFinalChunkId = null
     activeMessageId = null
+    streamLastQueuedChunkId = null
+    lastCompletedChunkId = null
     abandonSpeechAudioFocus()
     AstrynSoundEngine.setVoiceBusy(false)
     onSpeakingMessageChanged(null)
@@ -1115,6 +1249,7 @@ fun ChatScreen(
         activeSpeechRecognizer?.destroy()
       } catch (_: Exception) {}
       activeSpeechRecognizer = null
+      JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
     }
   }
 
@@ -1212,10 +1347,13 @@ fun ChatScreen(
           }
         }
       }
+      JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
     }
 
   lateinit var startSpeechRecognizerWithLocale: (Boolean, Boolean) -> Unit
   startSpeechRecognizerWithLocale = { useEnglishFallback, hasRetriedBusy ->
+    // Yield background JARVIS mic ownership cleanly to avoid ERROR_RECOGNIZER_BUSY conflicts
+    JarvisBackgroundVoiceManager.pauseMicForInlineCapture()
     liveVoiceFeedbackMessage = null
     isVoiceSessionWanted = true
     voicePrefixDraft = uiState.inputText
@@ -1231,10 +1369,10 @@ fun ChatScreen(
         putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
         putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
         putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+        putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
         putExtra(
           RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-          1500L,
+          600L,
         )
         putExtra(RecognizerIntent.EXTRA_PROMPT, "Aanya sun rahi hai… bolo yaar!")
       }
@@ -1285,6 +1423,7 @@ fun ChatScreen(
                 } else {
                   viewModel.appendVoiceTranscript(fallbackSpoken, voicePrefixDraft)
                 }
+                JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
                 return
               }
 
@@ -1345,6 +1484,7 @@ fun ChatScreen(
               }
               AstrynSoundEngine.play(context, AstrynSoundEffect.ERROR, bypassVoiceBusyGuard = true)
               viewModel.showActionFeedback(userHint)
+              JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
             }
 
             override fun onResults(results: Bundle?) {
@@ -1378,6 +1518,7 @@ fun ChatScreen(
               if (activeSpeechRecognizer === recognizer) {
                 activeSpeechRecognizer = null
               }
+              JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
@@ -1411,6 +1552,7 @@ fun ChatScreen(
           val msg = "Voice input is not supported on this device"
           if (isLiveVoiceMode) liveVoiceFeedbackMessage = msg
           viewModel.showActionFeedback(msg)
+          JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
         }
       }
     } else {
@@ -1423,6 +1565,7 @@ fun ChatScreen(
         val msg = "Voice input is not available on this device"
         if (isLiveVoiceMode) liveVoiceFeedbackMessage = msg
         viewModel.showActionFeedback(msg)
+        JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
       }
     }
   }
@@ -1452,14 +1595,20 @@ fun ChatScreen(
       isListeningVoice = false
       voiceRetryHandler.removeCallbacksAndMessages(null)
       AstrynSoundEngine.play(context, AstrynSoundEffect.VOICE_STOP, bypassVoiceBusyGuard = true)
-      try {
-        // Call stopListening() without immediately destroying so Android can deliver final onResults
-        activeSpeechRecognizer?.stopListening()
-      } catch (_: Exception) {
+      val rec = activeSpeechRecognizer
+      if (rec != null) {
         try {
-          activeSpeechRecognizer?.destroy()
-        } catch (_: Exception) {}
-        activeSpeechRecognizer = null
+          // Call stopListening() without immediately destroying so Android can deliver final onResults
+          rec.stopListening()
+        } catch (_: Exception) {
+          try {
+            rec.destroy()
+          } catch (_: Exception) {}
+          activeSpeechRecognizer = null
+          JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
+        }
+      } else {
+        JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
       }
     } else {
       speechController.stop()
@@ -1514,6 +1663,7 @@ fun ChatScreen(
         } catch (_: Exception) {}
         activeSpeechRecognizer = null
       }
+      JarvisBackgroundVoiceManager.resumeMicAfterInlineCapture()
       lastAutoSpokenMessageId =
         uiState.messages
           .lastOrNull { it.role == MessageRole.MODEL && it.status == MessageStatus.SUCCESS }

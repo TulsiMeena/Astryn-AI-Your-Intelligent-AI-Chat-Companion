@@ -1134,20 +1134,30 @@ private fun executeSmartDetectedAction(
         onActionFeedback("Opening Calendar reminder…")
       }
       "URL" -> {
-        val intent =
-          Intent(Intent.ACTION_VIEW, Uri.parse(action.payload)).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-          }
-        context.startActivity(intent)
-        onActionFeedback("Opening link…")
+        val candidateUrl = action.payload.trim()
+        if (!SafeMarkdownParser.isSafeExternalUrl(candidateUrl)) {
+          onActionFeedback("Blocked unsupported link format")
+        } else {
+          val intent =
+            Intent(Intent.ACTION_VIEW, Uri.parse(candidateUrl)).apply {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+          context.startActivity(intent)
+          onActionFeedback("Opening link…")
+        }
       }
       "PHONE" -> {
-        val intent =
-          Intent(Intent.ACTION_DIAL, Uri.parse("tel:${action.payload}")).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-          }
-        context.startActivity(intent)
-        onActionFeedback("Opening dialer…")
+        val sanitizedNumber = action.payload.filter { it.isDigit() || it in "+*#-" }.take(24)
+        if (sanitizedNumber.isBlank()) {
+          onActionFeedback("No valid phone number found")
+        } else {
+          val intent =
+            Intent(Intent.ACTION_DIAL, Uri.parse("tel:$sanitizedNumber")).apply {
+              addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+          context.startActivity(intent)
+          onActionFeedback("Opening dialer…")
+        }
       }
       "WHATSAPP" -> {
         val encodedText = Uri.encode(action.payload.ifBlank { fullMessageContent.take(1800) })

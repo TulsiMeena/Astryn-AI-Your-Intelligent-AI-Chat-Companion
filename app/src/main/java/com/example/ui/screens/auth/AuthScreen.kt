@@ -225,6 +225,14 @@ fun AuthScreen(
               roleBadge = defaultRoleBadge,
               provider = "Email",
             )
+            val activePrefs = preferencesRepository.preferencesFlow.value
+            com.example.data.repository.ChatHistoryRepository.getInstance()
+              .bindActiveUserSynchronously(
+                uid = activePrefs.userUid,
+                email = activePrefs.userEmail,
+                idToken = activePrefs.authIdToken,
+                context = context,
+              )
             pendingVerificationEmail = ""
             onAuthComplete()
             break
@@ -354,6 +362,14 @@ fun AuthScreen(
               roleBadge = session.roleBadge,
               provider = "Email",
             )
+            val activePrefs = preferencesRepository.preferencesFlow.value
+            com.example.data.repository.ChatHistoryRepository.getInstance()
+              .bindActiveUserSynchronously(
+                uid = activePrefs.userUid,
+                email = activePrefs.userEmail,
+                idToken = activePrefs.authIdToken,
+                context = context,
+              )
             onAuthComplete()
           }
         }
@@ -425,6 +441,14 @@ fun AuthScreen(
             roleBadge = session.roleBadge,
             provider = "Google",
           )
+          val activePrefs = preferencesRepository.preferencesFlow.value
+          com.example.data.repository.ChatHistoryRepository.getInstance()
+            .bindActiveUserSynchronously(
+              uid = activePrefs.userUid,
+              email = activePrefs.userEmail,
+              idToken = activePrefs.authIdToken,
+              context = context,
+            )
           isSubmitting = false
           onAuthComplete()
         }
@@ -815,6 +839,14 @@ fun AuthScreen(
                                   roleBadge = defaultRoleBadge,
                                   provider = "Email",
                                 )
+                                val activePrefs = preferencesRepository.preferencesFlow.value
+                                com.example.data.repository.ChatHistoryRepository.getInstance()
+                                  .bindActiveUserSynchronously(
+                                    uid = activePrefs.userUid,
+                                    email = activePrefs.userEmail,
+                                    idToken = activePrefs.authIdToken,
+                                    context = context,
+                                  )
                                 pendingVerificationEmail = ""
                                 onAuthComplete()
                               } else {

@@ -39,16 +39,19 @@ import java.util.concurrent.atomic.AtomicLong
  * [StateFlow] cache for immediate UI consistency and resilience against storage errors.
  */
 class ChatHistoryRepository(
-  private val chatDao: ChatDao? = null,
+  @Volatile private var chatDao: ChatDao? = null,
   private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) {
   private val conversationsMap = ConcurrentHashMap<String, ConversationEntity>()
   private val messagesByConversation = ConcurrentHashMap<String, MutableList<ChatMessage>>()
   private val searchableContentByConversation = ConcurrentHashMap<String, String>()
   private val conversationOwners = ConcurrentHashMap<String, String>()
+  private val conversationOwnerEmails = ConcurrentHashMap<String, String>()
   private val monotonicClock = AtomicLong(0L)
+  private val hasLoadedFromStorage = java.util.concurrent.atomic.AtomicBoolean(false)
 
   @Volatile private var activeUserUid: String = ""
+  @Volatile private var activeUserEmail: String = ""
   @Volatile private var activeAuthIdToken: String = ""
   @Volatile private var ownerPrefs: android.content.SharedPreferences? = null
 
@@ -58,16 +61,114 @@ class ChatHistoryRepository(
   private val _storageErrorFlow = MutableStateFlow<String?>(null)
   val storageErrorFlow: StateFlow<String?> = _storageErrorFlow.asStateFlow()
 
+  internal fun attachDao(dao: ChatDao) {
+    if (this.chatDao == null) {
+      this.chatDao = dao
+    }
+  }
+
+  private fun ensureOwnerPrefsLoaded(context: Context?) {
+    if (context == null || ownerPrefs != null) return
+    synchronized(this) {
+      if (ownerPrefs != null) return
+      try {
+        val prefs =
+          context.applicationContext.getSharedPreferences(
+            "astryn_conversation_owners",
+            Context.MODE_PRIVATE,
+          )
+        ownerPrefs = prefs
+        for ((k, v) in prefs.all) {
+          if (k.startsWith("owner_") && v is String && v.isNotBlank()) {
+            conversationOwners.putIfAbsent(k.removePrefix("owner_"), v.trim())
+          } else if (k.startsWith("email_") && !k.startsWith("email_uids_") && v is String && v.isNotBlank()) {
+            conversationOwnerEmails.putIfAbsent(k.removePrefix("email_"), v.trim().lowercase())
+          }
+        }
+      } catch (_: Exception) {}
+    }
+  }
+
+  private fun getAssociatedUidsForEmail(normalizedEmail: String): Set<String> {
+    if (normalizedEmail.isBlank()) return emptySet()
+    val raw =
+      try {
+        ownerPrefs?.getString("email_uids_$normalizedEmail", null).orEmpty()
+      } catch (_: Exception) {
+        ""
+      }
+    return raw.split(",").map { it.trim() }.filter { it.isNotBlank() && it != "__signed_out__" }.toSet()
+  }
+
+  private fun recordEmailUidAssociation(normalizedEmail: String, uid: String) {
+    val cleanUid = uid.trim()
+    if (normalizedEmail.isBlank() || cleanUid.isBlank() || cleanUid == "__signed_out__") return
+    try {
+      val existing = getAssociatedUidsForEmail(normalizedEmail)
+      if (cleanUid !in existing) {
+        val updated = (existing + cleanUid).joinToString(",")
+        ownerPrefs?.edit()?.putString("email_uids_$normalizedEmail", updated)?.apply()
+      }
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Synchronously binds the active user's UID and email on startup or immediately after login
+   * so there is zero race window before async [setActiveUser] loads Room & cloud vault.
+   */
+  fun bindActiveUserSynchronously(
+    uid: String,
+    email: String = "",
+    idToken: String = "",
+    context: Context? = null,
+  ) {
+    ensureOwnerPrefsLoaded(context)
+    val cleanUid = uid.trim()
+    val cleanEmail = email.trim().lowercase()
+    activeUserUid = cleanUid
+    activeUserEmail = if (cleanUid == "__signed_out__") "" else cleanEmail
+    activeAuthIdToken = if (cleanUid == "__signed_out__") "" else idToken.trim()
+    if (cleanUid.isNotBlank() && cleanUid != "__signed_out__" && cleanEmail.isNotBlank()) {
+      recordEmailUidAssociation(cleanEmail, cleanUid)
+    }
+    emitSortedConversations()
+  }
+
+  private fun selfHealActiveIdentityIfNeeded() {
+    val uid = activeUserUid
+    if (uid == "__signed_out__") {
+      try {
+        val prefs = UserPreferencesRepository.getInstance().preferencesFlow.value
+        if (prefs.isLoggedIn && prefs.userUid.isNotBlank()) {
+          activeUserUid = prefs.userUid.trim()
+          if (prefs.userEmail.isNotBlank()) {
+            activeUserEmail = prefs.userEmail.trim().lowercase()
+          }
+          if (prefs.authIdToken.isNotBlank()) {
+            activeAuthIdToken = prefs.authIdToken.trim()
+          }
+        }
+      } catch (_: Exception) {}
+    }
+  }
+
   /**
    * Returns true if [conversationId] belongs to the currently active authenticated user.
    * - When `activeUserUid` is empty (`""`, used in standalone unit tests), all local conversations are accessible.
    * - When `activeUserUid` is `"__signed_out__"`, zero conversations are accessible.
-   * - When `activeUserUid` is an authenticated UID, ONLY conversations bound to that exact UID are accessible.
+   * - When `activeUserUid` is an authenticated UID, ONLY conversations bound to that account (UID or normalized email) are accessible.
    */
   private fun isOwnedByActiveUser(conversationId: String): Boolean {
     val uid = activeUserUid
     if (uid.isBlank()) return true
     if (uid == "__signed_out__") return false
+
+    val currentEmail = activeUserEmail
+    val convEmail = conversationOwnerEmails[conversationId]
+    if (currentEmail.isNotBlank() && !convEmail.isNullOrBlank()) {
+      return convEmail == currentEmail
+    }
+
     val owner = conversationOwners[conversationId]
     if (owner != null) {
       return owner == uid
@@ -82,8 +183,15 @@ class ChatHistoryRepository(
     }
     if (conversationId.startsWith("${uid}_")) {
       conversationOwners[conversationId] = uid
+      if (currentEmail.isNotBlank()) {
+        conversationOwnerEmails[conversationId] = currentEmail
+      }
       try {
-        ownerPrefs?.edit()?.putString("owner_$conversationId", uid)?.apply()
+        val editor = ownerPrefs?.edit()?.putString("owner_$conversationId", uid)
+        if (currentEmail.isNotBlank()) {
+          editor?.putString("email_$conversationId", currentEmail)
+        }
+        editor?.apply()
       } catch (_: Exception) {}
       return true
     }
@@ -91,13 +199,25 @@ class ChatHistoryRepository(
   }
 
   private fun bindConversationToActiveUser(conversationId: String) {
+    selfHealActiveIdentityIfNeeded()
     val uid = activeUserUid
+    val email = activeUserEmail
     if (uid.isNotBlank() && uid != "__signed_out__") {
       val existingOwner = conversationOwners[conversationId]
-      if (existingOwner == null || existingOwner == uid) {
+      val existingEmail = conversationOwnerEmails[conversationId]
+      val isSameEmailAccount = email.isNotBlank() && existingEmail == email
+      if (existingOwner == null || existingOwner == uid || isSameEmailAccount) {
         conversationOwners[conversationId] = uid
+        if (email.isNotBlank()) {
+          conversationOwnerEmails[conversationId] = email
+          recordEmailUidAssociation(email, uid)
+        }
         try {
-          ownerPrefs?.edit()?.putString("owner_$conversationId", uid)?.apply()
+          val editor = ownerPrefs?.edit()?.putString("owner_$conversationId", uid)
+          if (email.isNotBlank()) {
+            editor?.putString("email_$conversationId", email)
+          }
+          editor?.apply()
         } catch (_: Exception) {}
       }
     }
@@ -122,58 +242,104 @@ class ChatHistoryRepository(
   }
 
   /**
-   * Sets the currently authenticated user's UID and Auth ID token, immediately filtering
-   * visible conversations to ONLY those owned by [uid] and syncing their private cloud vault.
+   * Sets the currently authenticated user's UID, normalized email, and Auth ID token, immediately filtering
+   * visible conversations to ONLY those owned by that account and syncing their private cloud vault.
    */
   suspend fun setActiveUser(
     uid: String,
     idToken: String = "",
     context: Context? = null,
     aliasUidsToMigrate: Set<String> = emptySet(),
+    userEmail: String = "",
   ) =
     withContext(ioDispatcher) {
-      if (context != null && ownerPrefs == null) {
-        try {
-          val prefs =
-            context.applicationContext.getSharedPreferences(
-              "astryn_conversation_owners",
-              Context.MODE_PRIVATE,
-            )
-          ownerPrefs = prefs
-          for ((k, v) in prefs.all) {
-            if (k.startsWith("owner_") && v is String && v.isNotBlank()) {
-              conversationOwners[k.removePrefix("owner_")] = v
-            }
-          }
-        } catch (_: Exception) {}
-      }
+      ensureOwnerPrefsLoaded(context)
 
-      activeUserUid = uid.trim()
-      activeAuthIdToken = idToken.trim()
+      val cleanUid = uid.trim()
+      val normalizedEmail = if (cleanUid == "__signed_out__") "" else userEmail.trim().lowercase()
+      activeUserUid = cleanUid
+      activeUserEmail = normalizedEmail
+      activeAuthIdToken = if (cleanUid == "__signed_out__") "" else idToken.trim()
 
-      if (conversationsMap.isEmpty() && chatDao != null) {
+      // ALWAYS load persisted Room SQLite history once, even if an in-memory chat was just started
+      if (chatDao != null && !hasLoadedFromStorage.get()) {
         loadFromStorageInternal(emitAfterLoad = false)
       }
 
       val currentUid = activeUserUid
+      val allAliasUids = LinkedHashSet<String>()
       if (currentUid.isNotBlank() && currentUid != "__signed_out__") {
-        // Safely migrate any same-email deterministic fallback alias conversations to the canonical UID
         for (rawAlias in aliasUidsToMigrate) {
-          val alias = rawAlias.trim()
-          if (alias.isBlank() || alias == "__signed_out__" || alias == currentUid) continue
-          val aliasConvIds =
-            (conversationOwners.entries.filter { it.value == alias }.map { it.key } +
-              conversationsMap.values.filter { it.ownerUid == alias }.map { it.id })
-              .distinct()
-          for (convId in aliasConvIds) {
-            conversationOwners[convId] = currentUid
-            try {
-              ownerPrefs?.edit()?.putString("owner_$convId", currentUid)?.apply()
-            } catch (_: Exception) {}
-            conversationsMap[convId]?.let { existing ->
-              conversationsMap[convId] = existing.copy(ownerUid = currentUid)
+          val a = rawAlias.trim()
+          if (a.isNotBlank() && a != "__signed_out__" && a != currentUid) {
+            allAliasUids.add(a)
+          }
+        }
+        if (normalizedEmail.isNotBlank()) {
+          recordEmailUidAssociation(normalizedEmail, currentUid)
+          val storedAliases = getAssociatedUidsForEmail(normalizedEmail)
+          for (a in storedAliases) {
+            if (a != currentUid) allAliasUids.add(a)
+          }
+          val fallback =
+            com.example.data.api.FirebaseRestAuthClient.fallbackUidForEmail(normalizedEmail)
+          if (fallback.isNotBlank() && fallback != currentUid) {
+            allAliasUids.add(fallback)
+          }
+          for (a in allAliasUids) {
+            recordEmailUidAssociation(normalizedEmail, a)
+          }
+        }
+
+        // Unify and migrate ALL conversations belonging to this account:
+        // (1) same normalized email, (2) any alias/fallback UID for this email, or
+        // (3) conversation IDs prefixed with currentUid_ or aliasUid_ (recovers any previously blank-owner rows).
+        val allCandidateConvIds =
+          (conversationsMap.keys + conversationOwners.keys + conversationOwnerEmails.keys).toSet()
+        for (convId in allCandidateConvIds) {
+          val owner = conversationOwners[convId] ?: conversationsMap[convId]?.ownerUid?.trim().orEmpty()
+          val convEmail = conversationOwnerEmails[convId].orEmpty()
+
+          // Strict multi-account guard: never claim a conversation explicitly owned by a DIFFERENT email
+          if (normalizedEmail.isNotBlank() && convEmail.isNotBlank() && convEmail != normalizedEmail) {
+            continue
+          }
+
+          val belongsToThisAccount =
+            owner == currentUid ||
+              (owner.isNotBlank() && owner in allAliasUids) ||
+              (normalizedEmail.isNotBlank() && convEmail == normalizedEmail) ||
+              convId.startsWith("${currentUid}_") ||
+              allAliasUids.any { alias -> convId.startsWith("${alias}_") }
+
+          if (belongsToThisAccount) {
+            val needsOwnerUpdate = owner != currentUid
+            val needsEmailStamp = normalizedEmail.isNotBlank() && convEmail != normalizedEmail
+            if (needsOwnerUpdate || needsEmailStamp) {
+              conversationOwners[convId] = currentUid
+              if (normalizedEmail.isNotBlank()) {
+                conversationOwnerEmails[convId] = normalizedEmail
+              }
+              try {
+                val editor = ownerPrefs?.edit()?.putString("owner_$convId", currentUid)
+                if (normalizedEmail.isNotBlank()) {
+                  editor?.putString("email_$convId", normalizedEmail)
+                }
+                editor?.apply()
+              } catch (_: Exception) {}
+              conversationsMap[convId]?.let { existing ->
+                if (existing.ownerUid != currentUid) {
+                  conversationsMap[convId] = existing.copy(ownerUid = currentUid)
+                }
+              }
+              try {
+                chatDao?.updateConversationOwner(id = convId, ownerUid = currentUid)
+              } catch (_: Exception) {}
             }
           }
+        }
+
+        for (alias in allAliasUids) {
           try {
             chatDao?.migrateConversationOwner(oldOwnerUid = alias, newOwnerUid = currentUid)
           } catch (_: Exception) {}
@@ -188,18 +354,55 @@ class ChatHistoryRepository(
           com.example.data.api.FirebaseRestAuthClient.fetchUserConversationsFromCloud(
             uid = currentUid,
             idToken = activeAuthIdToken,
-          )
+          ).toMutableList()
+        // Also pull any conversations stored under same-email alias UIDs (e.g., offline fallback UID)
+        for (alias in allAliasUids) {
+          if (activeUserUid != currentUid) break
+          val aliasCloudItems =
+            com.example.data.api.FirebaseRestAuthClient.fetchUserConversationsFromCloud(
+              uid = alias,
+              idToken = activeAuthIdToken,
+            )
+          if (aliasCloudItems.isNotEmpty()) {
+            cloudItems.addAll(aliasCloudItems)
+          }
+        }
+
         val cloudUpdatedAtById = HashMap<String, Long>(cloudItems.size)
         if (cloudItems.isNotEmpty() && activeUserUid == currentUid) {
           for (cloudConv in cloudItems) {
             val convId = cloudConv.conversation.id
-            cloudUpdatedAtById[convId] = cloudConv.conversation.updatedAt
+            val prevCloudTs = cloudUpdatedAtById[convId] ?: 0L
+            if (cloudConv.conversation.updatedAt > prevCloudTs) {
+              cloudUpdatedAtById[convId] = cloudConv.conversation.updatedAt
+            }
             val existingOwner = conversationOwners[convId]
-            if (existingOwner != null && existingOwner != currentUid) continue
+            val existingEmail = conversationOwnerEmails[convId]
+            if (
+              normalizedEmail.isNotBlank() &&
+                !existingEmail.isNullOrBlank() &&
+                existingEmail != normalizedEmail
+            ) {
+              continue
+            }
+            if (
+              existingOwner != null &&
+                existingOwner != currentUid &&
+                existingOwner !in allAliasUids
+            ) {
+              continue
+            }
 
             conversationOwners[convId] = currentUid
+            if (normalizedEmail.isNotBlank()) {
+              conversationOwnerEmails[convId] = normalizedEmail
+            }
             try {
-              ownerPrefs?.edit()?.putString("owner_$convId", currentUid)?.apply()
+              val editor = ownerPrefs?.edit()?.putString("owner_$convId", currentUid)
+              if (normalizedEmail.isNotBlank()) {
+                editor?.putString("email_$convId", normalizedEmail)
+              }
+              editor?.apply()
             } catch (_: Exception) {}
 
             val normalizedCloudConv = cloudConv.conversation.copy(ownerUid = currentUid)
@@ -212,19 +415,20 @@ class ChatHistoryRepository(
                 rebuildSearchableContentForConversation(convId)
               }
               try {
-                if (chatDao != null) {
-                  val inserted = chatDao.insertConversationIfAbsent(normalizedCloudConv)
+                val dao = chatDao
+                if (dao != null) {
+                  val inserted = dao.insertConversationIfAbsent(normalizedCloudConv)
                   if (inserted == -1L) {
-                    chatDao.updateConversationMetadata(
+                    dao.updateConversationMetadata(
                       id = normalizedCloudConv.id,
                       title = normalizedCloudConv.title,
                       preview = normalizedCloudConv.preview,
                       updatedAt = normalizedCloudConv.updatedAt,
                     )
-                    chatDao.updateConversationOwner(normalizedCloudConv.id, currentUid)
+                    dao.updateConversationOwner(normalizedCloudConv.id, currentUid)
                   }
                   for (msg in cloudConv.messages) {
-                    chatDao.upsertMessage(msg.toEntity(convId))
+                    dao.upsertMessage(msg.toEntity(convId))
                   }
                 }
               } catch (_: Exception) {}
@@ -293,16 +497,23 @@ class ChatHistoryRepository(
     @Volatile private var defaultInstance: ChatHistoryRepository? = null
 
     /**
-     * Returns the shared repository instance, upgrading it with [ChatDao] when provided.
+     * Returns the single shared repository instance, attaching [ChatDao] in-place when provided
+     * so callers never end up holding split instances.
      */
     fun getInstance(chatDao: ChatDao? = null): ChatHistoryRepository {
       val current = defaultInstance
-      if (current != null && (chatDao == null || current.chatDao != null)) {
+      if (current != null) {
+        if (chatDao != null && current.chatDao == null) {
+          current.attachDao(chatDao)
+        }
         return current
       }
       return synchronized(this) {
         val existing = defaultInstance
-        if (existing != null && (chatDao == null || existing.chatDao != null)) {
+        if (existing != null) {
+          if (chatDao != null && existing.chatDao == null) {
+            existing.attachDao(chatDao)
+          }
           existing
         } else {
           ChatHistoryRepository(chatDao = chatDao).also { defaultInstance = it }
@@ -402,21 +613,28 @@ class ChatHistoryRepository(
           conversationOwners.putIfAbsent(conv.id, persistedOwner)
         }
         val resolvedOwner = conversationOwners[conv.id] ?: persistedOwner
-        conversationsMap[conv.id] =
-          conv.copy(
-            title = conv.title.ifBlank { "Untitled Conversation" },
-            updatedAt = safeUpdated,
-            ownerUid = resolvedOwner,
-          )
-        val mappedMessages =
-          groupedMessages[conv.id]
-            ?.mapNotNull { entity -> entity.toDomainOrNull() }
-            ?.sortedBy { it.timestamp }
-            ?: emptyList()
-        messagesByConversation[conv.id] = mappedMessages.toMutableList()
-        rebuildSearchableContentForConversation(conv.id)
+        val existingInMemory = conversationsMap[conv.id]
+        if (existingInMemory == null || safeUpdated >= existingInMemory.updatedAt) {
+          conversationsMap[conv.id] =
+            conv.copy(
+              title = conv.title.ifBlank { "Untitled Conversation" },
+              updatedAt = safeUpdated,
+              ownerUid = resolvedOwner.ifBlank { existingInMemory?.ownerUid.orEmpty() },
+            )
+          val mappedMessages =
+            groupedMessages[conv.id]
+              ?.mapNotNull { entity -> entity.toDomainOrNull() }
+              ?.sortedBy { it.timestamp }
+              ?: emptyList()
+          val existingMsgs = messagesByConversation[conv.id]
+          if (existingMsgs == null || mappedMessages.size >= existingMsgs.size) {
+            messagesByConversation[conv.id] = mappedMessages.toMutableList()
+            rebuildSearchableContentForConversation(conv.id)
+          }
+        }
       }
 
+      hasLoadedFromStorage.set(true)
       if (emitAfterLoad) {
         emitSortedConversations()
       }
@@ -452,12 +670,17 @@ class ChatHistoryRepository(
         }
 
       try {
+        selfHealActiveIdentityIfNeeded()
         val existingOwner = conversationOwners[conversationId]
+        val existingEmail = conversationOwnerEmails[conversationId]
+        val isSameEmailAccount =
+          activeUserEmail.isNotBlank() && existingEmail == activeUserEmail
         if (
           activeUserUid.isNotBlank() &&
             activeUserUid != "__signed_out__" &&
             existingOwner != null &&
-            existingOwner != activeUserUid
+            existingOwner != activeUserUid &&
+            !isSameEmailAccount
         ) {
           return@withContext Result.failure(
             IllegalStateException("Security Policy: Cannot write to another user's conversation.")
@@ -556,20 +779,21 @@ class ChatHistoryRepository(
         emitSortedConversations()
 
         // Persist to SQLite if available and message is not an empty streaming placeholder
-        if (chatDao != null && safeMessage.content.isNotBlank()) {
-          val insertedRowId = chatDao.insertConversationIfAbsent(updatedConv)
+        val dao = chatDao
+        if (dao != null && safeMessage.content.isNotBlank()) {
+          val insertedRowId = dao.insertConversationIfAbsent(updatedConv)
           if (insertedRowId == -1L) {
-            chatDao.updateConversationMetadata(
+            dao.updateConversationMetadata(
               id = updatedConv.id,
               title = updatedConv.title,
               preview = updatedConv.preview,
               updatedAt = updatedConv.updatedAt,
             )
             if (resolvedOwnerUid.isNotBlank() && existingConv?.ownerUid != resolvedOwnerUid) {
-              chatDao.updateConversationOwner(updatedConv.id, resolvedOwnerUid)
+              dao.updateConversationOwner(updatedConv.id, resolvedOwnerUid)
             }
           }
-          chatDao.upsertMessage(safeMessage.toEntity(conversationId))
+          dao.upsertMessage(safeMessage.toEntity(conversationId))
         }
 
         // Sync to authenticated user's isolated cloud vault when message is complete
@@ -619,7 +843,9 @@ class ChatHistoryRepository(
           return@withContext emptyList()
         }
         val existingOwner = conversationOwners[conversationId]
-        if (existingOwner != null && existingOwner != activeUserUid) {
+        val existingEmail = conversationOwnerEmails[conversationId]
+        val sameEmail = activeUserEmail.isNotBlank() && existingEmail == activeUserEmail
+        if (existingOwner != null && existingOwner != activeUserUid && !sameEmail) {
           return@withContext emptyList()
         }
         if (conversationsMap.containsKey(conversationId) && !isOwnedByActiveUser(conversationId)) {
@@ -681,8 +907,9 @@ class ChatHistoryRepository(
 
         rebuildSearchableContentForConversation(conversationId)
 
-        if (chatDao != null && removedIds.isNotEmpty()) {
-          chatDao.deleteMessagesByIds(conversationId, removedIds)
+        val dao = chatDao
+        if (dao != null && removedIds.isNotEmpty()) {
+          dao.deleteMessagesByIds(conversationId, removedIds)
         }
 
         val lastMeaningful = retainedMessages.lastOrNull { it.content.isNotBlank() }
@@ -789,8 +1016,13 @@ class ChatHistoryRepository(
         messagesByConversation.remove(conversationId)
         searchableContentByConversation.remove(conversationId)
         conversationOwners.remove(conversationId)
+        conversationOwnerEmails.remove(conversationId)
         try {
-          ownerPrefs?.edit()?.remove("owner_$conversationId")?.apply()
+          ownerPrefs
+            ?.edit()
+            ?.remove("owner_$conversationId")
+            ?.remove("email_$conversationId")
+            ?.apply()
         } catch (_: Exception) {}
         com.example.ui.components.SafeMarkdownParser.clearCaches()
         emitSortedConversations()
@@ -829,8 +1061,13 @@ class ChatHistoryRepository(
             messagesByConversation.remove(convId)
             searchableContentByConversation.remove(convId)
             conversationOwners.remove(convId)
+            conversationOwnerEmails.remove(convId)
             try {
-              ownerPrefs?.edit()?.remove("owner_$convId")?.apply()
+              ownerPrefs
+                ?.edit()
+                ?.remove("owner_$convId")
+                ?.remove("email_$convId")
+                ?.apply()
             } catch (_: Exception) {}
             chatDao?.deleteAllMessagesForConversation(convId)
             chatDao?.deleteConversationById(convId)
@@ -882,8 +1119,13 @@ class ChatHistoryRepository(
           messagesByConversation.remove(convId)
           searchableContentByConversation.remove(convId)
           conversationOwners.remove(convId)
+          conversationOwnerEmails.remove(convId)
           try {
-            ownerPrefs?.edit()?.remove("owner_$convId")?.apply()
+            ownerPrefs
+              ?.edit()
+              ?.remove("owner_$convId")
+              ?.remove("email_$convId")
+              ?.apply()
           } catch (_: Exception) {}
           chatDao?.deleteAllMessagesForConversation(convId)
           chatDao?.deleteConversationById(convId)

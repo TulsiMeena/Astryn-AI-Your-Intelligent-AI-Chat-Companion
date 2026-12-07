@@ -136,17 +136,23 @@ class ZoyaForegroundService : Service() {
       ACTION_TOGGLE_MUTE -> {
         if (onNotificationToggleMute != null) {
           onNotificationToggleMute?.invoke()
-          isMuted = !isMuted
+          isMuted = JarvisBackgroundVoiceManager.stateFlow.value.isMuted
         } else {
           isMuted = JarvisBackgroundVoiceManager.toggleMute(applicationContext)
         }
         val notification = buildNotification(currentMoodName, currentInteractionState, isMuted)
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
         nm?.notify(NOTIFICATION_ID, notification)
-        return START_STICKY
+        return if (JarvisBackgroundVoiceManager.stateFlow.value.isActive) START_STICKY else START_NOT_STICKY
       }
 
       else -> {
+        // Avoid zombie foreground service + WakeLock after process death when no active session exists
+        if (intent == null && !JarvisBackgroundVoiceManager.stateFlow.value.isActive) {
+          stopSelfCleanly()
+          return START_NOT_STICKY
+        }
+
         currentMoodName =
           intent?.getStringExtra(EXTRA_MOOD_NAME)
             ?: JarvisBackgroundVoiceManager.stateFlow.value.selectedMood.badge
@@ -322,7 +328,7 @@ class ZoyaForegroundService : Service() {
       else "$statusText in background • $moodBadge"
 
     return NotificationCompat.Builder(this, CHANNEL_ID)
-      .setSmallIcon(R.mipmap.ic_launcher)
+      .setSmallIcon(R.drawable.ic_astryn_notif)
       .setContentTitle("Astryn JARVIS • Live Voice Active")
       .setContentText(subtitle)
       .setOngoing(true)

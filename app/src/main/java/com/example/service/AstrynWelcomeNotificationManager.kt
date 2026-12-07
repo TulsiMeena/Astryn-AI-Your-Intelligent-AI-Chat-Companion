@@ -134,7 +134,7 @@ object AstrynWelcomeNotificationManager {
 
       val builder =
         NotificationCompat.Builder(appCtx, WELCOME_CHANNEL_ID)
-          .setSmallIcon(R.mipmap.ic_launcher)
+          .setSmallIcon(R.drawable.ic_astryn_notif)
           .setContentTitle(titleText)
           .setContentText(shortSummary)
           .setSubText("Astryn AI • by Amit Meena")

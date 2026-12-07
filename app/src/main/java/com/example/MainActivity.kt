@@ -117,6 +117,18 @@ class MainActivity : ComponentActivity() {
     val database = NovaChatDatabase.getInstance(applicationContext)
     val historyRepository = ChatHistoryRepository.getInstance(database.chatDao())
     val preferencesRepository = UserPreferencesRepository.getInstance(applicationContext)
+    val initialPrefsSnapshot = preferencesRepository.preferencesFlow.value
+    historyRepository.bindActiveUserSynchronously(
+      uid =
+        if (initialPrefsSnapshot.isLoggedIn && initialPrefsSnapshot.userUid.isNotBlank()) {
+          initialPrefsSnapshot.userUid
+        } else {
+          "__signed_out__"
+        },
+      email = if (initialPrefsSnapshot.isLoggedIn) initialPrefsSnapshot.userEmail else "",
+      idToken = if (initialPrefsSnapshot.isLoggedIn) initialPrefsSnapshot.authIdToken else "",
+      context = applicationContext,
+    )
     val apiKeyManager = UserApiKeyManager.getInstance(applicationContext)
     NetworkConnectivityMonitor.getInstance(applicationContext)
     com.example.ui.audio.AstrynSoundEngine.preload(applicationContext)
@@ -258,11 +270,20 @@ class MainActivity : ComponentActivity() {
           }
         val aliasUids =
           if (isUserAuthenticated && userPreferences.userEmail.isNotBlank()) {
+            val aliases = LinkedHashSet<String>()
             val fallback =
               com.example.data.api.FirebaseRestAuthClient.fallbackUidForEmail(
                 userPreferences.userEmail
               )
-            if (fallback.isNotBlank() && fallback != effectiveUid) setOf(fallback) else emptySet()
+            if (fallback.isNotBlank() && fallback != effectiveUid) {
+              aliases.add(fallback)
+            }
+            userPreferences.knownAccounts
+              .filter { it.email.equals(userPreferences.userEmail, ignoreCase = true) }
+              .map { it.canonicalUid.trim() }
+              .filter { it.isNotBlank() && it != effectiveUid }
+              .forEach { aliases.add(it) }
+            aliases
           } else {
             emptySet()
           }
@@ -280,6 +301,7 @@ class MainActivity : ComponentActivity() {
           idToken = if (isUserAuthenticated) userPreferences.authIdToken else "",
           context = applicationContext,
           aliasUidsToMigrate = aliasUids,
+          userEmail = if (isUserAuthenticated) userPreferences.userEmail else "",
         )
 
         if (!isUserAuthenticated) {

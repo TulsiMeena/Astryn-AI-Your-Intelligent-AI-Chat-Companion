@@ -984,9 +984,17 @@ class GeminiService(
       activeModelId.contains("gemini-3", ignoreCase = true) ||
         activeModelId.contains("pro", ignoreCase = true)
     if (activeGirlfriendMood != null) {
-      generationConfig.put("temperature", 0.92)
-      generationConfig.put("topP", 0.95)
-      generationConfig.put("maxOutputTokens", if (isThinkingHeavyModel) 4096 else 1024)
+      generationConfig.put("temperature", 0.85)
+      generationConfig.put("topP", 0.92)
+      generationConfig.put("maxOutputTokens", if (isThinkingHeavyModel) 1024 else 320)
+      if (
+        includeThinkingConfig &&
+          activeModelId.contains("2.5", ignoreCase = true) &&
+          !activeModelId.contains("pro", ignoreCase = true)
+      ) {
+        // Disable silent thinking tokens for real-time Voice-to-Voice JARVIS so first token arrives in <500ms
+        generationConfig.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+      }
     } else {
       generationConfig.put("temperature", preferences.responseStyle.temperature)
       generationConfig.put("topP", 0.95)

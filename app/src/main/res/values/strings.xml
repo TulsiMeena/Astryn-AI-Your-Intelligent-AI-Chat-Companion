@@ -32,7 +32,7 @@
     <string name="home_suggestions_header">SUGGESTED CAPABILITIES</string>
     <string name="chat_back_desc">Return to Home Screen</string>
     <string name="chat_placeholder_title">Active Conversation</string>
-    <string name="chat_placeholder_desc">Prompt 4 will implement the full message bubble stream, code syntax highlighting, and persistent chat thread.</string>
+    <string name="chat_placeholder_desc">Active Astryn AI conversation with real-time streaming, formatted code, and saved history.</string>
     <string name="explore_placeholder_title">Explore Capabilities</string>
     <string name="settings_placeholder_title">Application Settings</string>
     <string name="sidebar_close_desc">Close navigation menu</string>

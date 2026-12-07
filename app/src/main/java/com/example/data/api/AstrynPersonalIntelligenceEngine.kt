@@ -707,7 +707,7 @@ object AstrynPersonalIntelligenceEngine {
         fun getProject(userId: String, projectIdOrName: String? = null): ProjectContextRecord {
             val cleanUser = userId.trim().ifBlank { "anonymous_local_user" }
             ensureInitialized(cleanUser)
-            val map = userProjects[cleanUser]!!
+            val map = userProjects[cleanUser] ?: return defaultAstrynProject(cleanUser)
             if (!projectIdOrName.isNullOrBlank()) {
                 val needle = projectIdOrName.trim().lowercase()
                 map[needle]?.let { return it }
@@ -1512,7 +1512,7 @@ object AstrynPersonalIntelligenceEngine {
                     1 -> "Tomorrow ($dateStr)"
                     else -> runCatching {
                         val parser = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply { isLenient = false }
-                        val parsedDate = parser.parse(dateStr)!!
+                        val parsedDate = parser.parse(dateStr) ?: return@runCatching dateStr
                         val shortDay = SimpleDateFormat("EEE", Locale.US).format(parsedDate)
                         "$shortDay ($dateStr)"
                     }.getOrDefault(dateStr)

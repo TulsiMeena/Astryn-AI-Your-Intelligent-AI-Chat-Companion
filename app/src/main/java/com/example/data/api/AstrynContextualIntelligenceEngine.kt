@@ -445,8 +445,9 @@ object AstrynContextualIntelligenceEngine {
               updatedAtMs = msg.timestamp,
             )
           } else if (!isFollowUp && kws.size >= 2 && jaccardOverlap(current.keywords, kws) < 0.08) {
-            stack.removeAll { it.topicId == current!!.topicId }
-            stack.add(current)
+            val prev = current
+            stack.removeAll { it.topicId == prev.topicId }
+            stack.add(prev)
             if (stack.size > MAX_TOPIC_STACK_DEPTH) stack.removeAt(0)
             current = ConversationTopicFrame(
               topicId = "topic_${msg.id}",

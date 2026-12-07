@@ -707,10 +707,11 @@ object AstrynScienceEngine {
             ?: Regex("""increase\s+temperature\s+by\s+(\d+(?:\.\d+)?)""", RegexOption.IGNORE_CASE).find(lower)
         if (tempDeltaMatch != null) {
             val delta = BigDecimal(tempDeltaMatch.groupValues[1])
-            if (params.containsKey("m") && params.containsKey("c") && params.containsKey("dT")) {
-                val newDt = params["dT"]!!.add(delta, MC)
-                val m = params["m"]!!
-                val c = params["c"]!!
+            val dtVal = params["dT"]
+            val m = params["m"]
+            val c = params["c"]
+            if (dtVal != null && m != null && c != null) {
+                val newDt = dtVal.add(delta, MC)
                 return solve("Calculate heat required for mass ${AstrynPrecisionCalculator.formatNumber(m)} kg, specific heat ${AstrynPrecisionCalculator.formatNumber(c)} J/kgC and temperature change ${AstrynPrecisionCalculator.formatNumber(newDt)} C", emptyList(), userUid, conversationId)
             }
         }

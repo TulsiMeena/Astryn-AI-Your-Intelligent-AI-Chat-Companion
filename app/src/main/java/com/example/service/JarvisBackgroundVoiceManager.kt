@@ -127,6 +127,7 @@ object JarvisBackgroundVoiceManager {
   @Volatile private var hasSpokenPreAuthWelcomeInLaunch: Boolean = false
   @Volatile private var userExplicitlyStoppedInThisLaunch: Boolean = false
   @Volatile private var isStoppingWithFarewell: Boolean = false
+  @Volatile private var isPausedForInlineMic: Boolean = false
   private val fallbackVoiceHistory = mutableListOf<ChatMessage>()
   private val geminiService: GeminiService by lazy { GeminiService() }
 
@@ -147,6 +148,7 @@ object JarvisBackgroundVoiceManager {
           st.isActive &&
           st.autoHandsFree &&
           !st.isMuted &&
+          !isPausedForInlineMic &&
           !st.isEffectiveSpeaking &&
           !st.isEffectiveProcessing &&
           !st.wsSnapshot.isMicRecording &&
@@ -285,6 +287,7 @@ object JarvisBackgroundVoiceManager {
     appContext = appCtx
     userExplicitlyStoppedInThisLaunch = false
     isStoppingWithFarewell = false
+    isPausedForInlineMic = false
     mainHandler.removeCallbacks(farewellTimeoutRunnable)
 
     val alreadyActive = _stateFlow.value.isActive
@@ -753,6 +756,7 @@ object JarvisBackgroundVoiceManager {
     val ctx = context?.applicationContext ?: appContext
     userExplicitlyStoppedInThisLaunch = true
     isStoppingWithFarewell = false
+    isPausedForInlineMic = false
     mainHandler.removeCallbacks(farewellTimeoutRunnable)
     mainHandler.removeCallbacks(pendingRestartRunnable)
     durationTickerJob?.cancel()
@@ -795,9 +799,46 @@ object JarvisBackgroundVoiceManager {
     }
   }
 
+  /**
+   * Temporarily yields hardware microphone ownership when ChatScreen inline dictation starts,
+   * avoiding Android SpeechRecognizer ERROR_RECOGNIZER_BUSY conflicts without terminating JARVIS.
+   */
+  fun pauseMicForInlineCapture() {
+    if (!_stateFlow.value.isActive) return
+    isPausedForInlineMic = true
+    mainHandler.removeCallbacks(pendingRestartRunnable)
+    stopFallbackRecognizerOnMain()
+    try {
+      liveWsSession?.stopMicrophoneStreaming()
+    } catch (_: Exception) {}
+  }
+
+  /**
+   * Resumes background JARVIS hands-free listening after ChatScreen inline dictation completes.
+   */
+  fun resumeMicAfterInlineCapture() {
+    if (!isPausedForInlineMic) return
+    isPausedForInlineMic = false
+    val st = _stateFlow.value
+    if (
+      st.isActive &&
+        st.autoHandsFree &&
+        !st.isMuted &&
+        !st.isEffectiveSpeaking &&
+        !st.isEffectiveProcessing
+    ) {
+      scheduleFallbackListeningRestart(delayMs = 350L)
+    }
+  }
+
   private fun scheduleFallbackListeningRestart(delayMs: Long) {
     mainHandler.removeCallbacks(pendingRestartRunnable)
-    if (_stateFlow.value.isActive && _stateFlow.value.autoHandsFree && !_stateFlow.value.isMuted) {
+    if (
+      _stateFlow.value.isActive &&
+        _stateFlow.value.autoHandsFree &&
+        !_stateFlow.value.isMuted &&
+        !isPausedForInlineMic
+    ) {
       mainHandler.postDelayed(pendingRestartRunnable, delayMs)
     }
   }
@@ -822,12 +863,12 @@ object JarvisBackgroundVoiceManager {
   private fun startFallbackSpeechRecognizerInternal(useEnglishFallback: Boolean) {
     val ctx = appContext ?: return
     val st = _stateFlow.value
-    if (!st.isActive || st.isMuted || st.isEffectiveSpeaking || st.isEffectiveProcessing) return
+    if (!st.isActive || st.isMuted || isPausedForInlineMic || st.isEffectiveSpeaking || st.isEffectiveProcessing) return
     if (!hasAudioPermission(ctx)) return
 
     mainHandler.post {
       val latest = _stateFlow.value
-      if (!latest.isActive || latest.isMuted || latest.isEffectiveSpeaking || latest.isEffectiveProcessing) {
+      if (!latest.isActive || latest.isMuted || isPausedForInlineMic || latest.isEffectiveSpeaking || latest.isEffectiveProcessing) {
         return@post
       }
       if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
@@ -857,10 +898,10 @@ object JarvisBackgroundVoiceManager {
           putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
           putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
           putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
-          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 2200L)
+          putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 750L)
           putExtra(
             RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
-            1500L,
+            500L,
           )
         }
 
@@ -943,10 +984,10 @@ object JarvisBackgroundVoiceManager {
                 val restartDelay =
                   if (isSilenceTimeout) {
                     consecutiveRecognizerErrors = 0
-                    650L
+                    300L
                   } else {
                     consecutiveRecognizerErrors++
-                    (600L * consecutiveRecognizerErrors).coerceAtMost(3000L)
+                    (450L * consecutiveRecognizerErrors).coerceAtMost(2400L)
                   }
                 scheduleFallbackListeningRestart(delayMs = restartDelay)
               }
@@ -977,7 +1018,7 @@ object JarvisBackgroundVoiceManager {
                 consecutiveRecognizerErrors = 0
                 processFallbackVoicePrompt(best)
               } else if (_stateFlow.value.isActive && _stateFlow.value.autoHandsFree && !_stateFlow.value.isMuted) {
-                scheduleFallbackListeningRestart(delayMs = 600L)
+                scheduleFallbackListeningRestart(delayMs = 300L)
               }
               updateVoiceBusyAndNotification()
             }
@@ -1120,6 +1161,51 @@ object JarvisBackgroundVoiceManager {
     return false
   }
 
+  /**
+   * Enables Google Web Grounding in Voice Mode ONLY when the user explicitly asks for
+   * live/real-time information (weather, news, sports scores, stock/gold prices, today's updates).
+   * Skipping web search on casual queries saves 2-4 seconds per voice turn.
+   */
+  private fun needsLiveWebSearchForVoice(prompt: String): Boolean {
+    val q = prompt.lowercase(Locale.ROOT)
+    val liveSignals =
+      listOf(
+        "weather", "mausam", "temperature", "barish", "rain",
+        "news", "khabar", "headline", "latest", "today", "aaj ka", "aaj ki",
+        "score", "match", "ipl", "cricket", "world cup",
+        "price", "rate", "stock", "share", "nifty", "sensex", "bitcoin", "gold", "dollar", "petrol",
+        "current", "live", "abhi ka", "abhi ki", "trending", "election", "result",
+      )
+    return liveSignals.any { q.contains(it) }
+  }
+
+  /**
+   * Extracts the next speakable sentence from [buffer] if a natural clause/sentence boundary is ready,
+   * removing it from [buffer] and returning it for immediate streaming TTS playback.
+   */
+  private fun extractReadySpeechSentence(buffer: StringBuilder): String? {
+    if (buffer.length < 16) return null
+    val str = buffer.toString()
+    var splitIdx = -1
+    for (i in str.indices) {
+      val ch = str[i]
+      val isHardEnd = ch == '.' || ch == '?' || ch == '!' || ch == '।' || ch == '\n'
+      val isSoftEnd = (ch == ',' || ch == ';' || ch == ':') && i >= 52
+      if ((isHardEnd && i >= 12) || isSoftEnd) {
+        // Avoid splitting on decimal points like "2.5"
+        if (ch == '.' && i > 0 && i + 1 < str.length && str[i - 1].isDigit() && str[i + 1].isDigit()) {
+          continue
+        }
+        splitIdx = i + 1
+        break
+      }
+    }
+    if (splitIdx <= 0) return null
+    val chunk = str.substring(0, splitIdx).trim()
+    buffer.delete(0, splitIdx)
+    return chunk.takeIf { it.isNotBlank() }
+  }
+
   private fun processFallbackVoicePrompt(spokenPrompt: String) {
     val cleanPrompt = spokenPrompt.trim()
     if (cleanPrompt.isEmpty() || !_stateFlow.value.isActive || isStoppingWithFarewell) return
@@ -1137,26 +1223,82 @@ object JarvisBackgroundVoiceManager {
     updateVoiceBusyAndNotification()
 
     val mood = _stateFlow.value.selectedMood
-    val historySnapshot = synchronized(fallbackVoiceHistory) { fallbackVoiceHistory.toList() }
+    val historySnapshot = synchronized(fallbackVoiceHistory) { fallbackVoiceHistory.takeLast(6) }
 
     fallbackGenerationJob =
       scope.launch {
-        val prefs = UserPreferencesRepository.getInstance(appContext).preferencesFlow.value
+        val ctx = appContext
+        val prefs = UserPreferencesRepository.getInstance(ctx).preferencesFlow.value
         val accumulated = StringBuilder()
+        val pendingSpeech = StringBuilder()
+        val streamUtteranceId = "jarvis_stream_${System.currentTimeMillis()}"
+        var streamTtsOpened = false
+        var spokenChunkCount = 0
+        val useWebGrounding = needsLiveWebSearchForVoice(cleanPrompt)
+
+        val onStreamCompleteResumeMic: () -> Unit = {
+          val st = _stateFlow.value
+          if (st.isActive && st.autoHandsFree && !st.isMuted) {
+            scheduleFallbackListeningRestart(delayMs = 150L)
+          }
+        }
 
         try {
           if (GeminiService.isApiKeyConfigured()) {
+            // Always route Voice-to-Voice through ultra-fast Gemini 2.5 Flash (never slow Pro models)
+            val fastVoiceModel = GeminiService.DEFAULT_MODEL
             geminiService
               .streamGenerateContent(
                 history = historySnapshot,
                 prompt = cleanPrompt,
                 preferences = prefs,
+                model = fastVoiceModel,
+                maxContextTokens = 4_000,
                 liveVoiceMood = mood,
+                enableWebGrounding = useWebGrounding,
                 conversationId = _stateFlow.value.activeConversationId.orEmpty(),
               )
               .collect { delta ->
-                if (delta.isNotEmpty()) {
+                if (delta.isNotEmpty() && _stateFlow.value.isActive) {
                   accumulated.append(delta)
+                  pendingSpeech.append(delta)
+
+                  val readySentence = extractReadySpeechSentence(pendingSpeech)
+                  if (
+                    readySentence != null &&
+                      ctx != null &&
+                      !GeminiLiveVoiceSession.isErrorOrSystemDiagnosticText(readySentence)
+                  ) {
+                    val tts = ensureSpeechController(ctx)
+                    if (!streamTtsOpened) {
+                      stopFallbackRecognizerOnMain()
+                      streamTtsOpened =
+                        tts.beginGirlfriendStream(
+                          utteranceId = streamUtteranceId,
+                          mood = mood,
+                          onFinished = onStreamCompleteResumeMic,
+                        )
+                    }
+                    if (streamTtsOpened) {
+                      val queued =
+                        tts.enqueueGirlfriendStreamSentence(
+                          utteranceId = streamUtteranceId,
+                          rawSentence = readySentence,
+                          mood = mood,
+                          isFirstChunk = spokenChunkCount == 0,
+                        )
+                      if (queued) {
+                        spokenChunkCount++
+                        _stateFlow.update {
+                          it.copy(
+                            isGeneratingFallback = false,
+                            lastAssistantText = accumulated.toString().trim(),
+                          )
+                        }
+                        updateVoiceBusyAndNotification()
+                      }
+                    }
+                  }
                 }
               }
           }
@@ -1199,7 +1341,33 @@ object JarvisBackgroundVoiceManager {
         }
         updateVoiceBusyAndNotification()
 
-        speakFallbackResponseAndResumeListening(text = finalReply, mood = mood)
+        if (streamTtsOpened && ctx != null) {
+          val tts = ensureSpeechController(ctx)
+          val remainingTail = pendingSpeech.toString().trim()
+          if (
+            remainingTail.isNotBlank() &&
+              !GeminiLiveVoiceSession.isErrorOrSystemDiagnosticText(remainingTail)
+          ) {
+            val queued =
+              tts.enqueueGirlfriendStreamSentence(
+                utteranceId = streamUtteranceId,
+                rawSentence = remainingTail,
+                mood = mood,
+                isFirstChunk = spokenChunkCount == 0,
+              )
+            if (queued) {
+              spokenChunkCount++
+            }
+          }
+          if (spokenChunkCount > 0) {
+            tts.finishGirlfriendStream(streamUtteranceId, hasSpokenAnyChunk = true)
+          } else {
+            tts.finishGirlfriendStream(streamUtteranceId, hasSpokenAnyChunk = false)
+            speakFallbackResponseAndResumeListening(text = finalReply, mood = mood)
+          }
+        } else {
+          speakFallbackResponseAndResumeListening(text = finalReply, mood = mood)
+        }
       }
   }
 
@@ -1215,7 +1383,7 @@ object JarvisBackgroundVoiceManager {
       onFinished = {
         val st = _stateFlow.value
         if (st.isActive && st.autoHandsFree && !st.isMuted) {
-          scheduleFallbackListeningRestart(delayMs = 350L)
+          scheduleFallbackListeningRestart(delayMs = 150L)
         }
       },
     )
